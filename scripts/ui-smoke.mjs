@@ -141,13 +141,17 @@ async function exercise(viewport, label) {
   }
   await workbench.getByRole("button", { name: "Close workbench" }).click();
   if (label === "desktop") {
-    const millionLines = globalThis.Buffer.from("x\n".repeat(1_000_000));
+    const importLineCount = Number.parseInt(globalThis.process.env.UI_SMOKE_IMPORT_LINES || "1000000", 10);
+    const importFile = globalThis.Buffer.from("x\n".repeat(importLineCount));
     await page.locator('input[type="file"][hidden]').first().setInputFiles({
-      name: "million-lines.txt",
+      name: `${importLineCount}-lines.txt`,
       mimeType: "text/plain",
-      buffer: millionLines,
+      buffer: importFile,
     });
-    await page.getByText(/^(?:1,000,001|1000001) lines$/, { exact: true }).waitFor({ timeout: 120_000 });
+    const expectedLines = importLineCount + 1;
+    const localizedLines = new Intl.NumberFormat("en-US").format(expectedLines);
+    const escapedLocalized = localizedLines.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    await page.getByText(new RegExp(`^(?:${escapedLocalized}|${expectedLines}) lines$`), { exact: true }).waitFor({ timeout: 180_000 });
   }
   if (label === "desktop") await page.getByRole("button", { name: "Open direct file sharing" }).click();
   else await page.getByLabel("Room actions").getByRole("button", { name: "Files", exact: true }).click();

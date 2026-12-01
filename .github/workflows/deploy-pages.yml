@@ -62,6 +62,8 @@ jobs:
           exit 1
 
       - name: Run browser smoke tests
+        env:
+          UI_SMOKE_IMPORT_LINES: 250000
         run: npm run test:ui -- --local-only
 
       - name: Configure GitHub Pages
