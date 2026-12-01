@@ -147,7 +147,7 @@ async function exercise(viewport, label) {
       mimeType: "text/plain",
       buffer: millionLines,
     });
-    await page.getByText("1000001 lines", { exact: true }).waitFor({ timeout: 120_000 });
+    await page.getByText(/^(?:1,000,001|1000001) lines$/, { exact: true }).waitFor({ timeout: 120_000 });
   }
   if (label === "desktop") await page.getByRole("button", { name: "Open direct file sharing" }).click();
   else await page.getByLabel("Room actions").getByRole("button", { name: "Files", exact: true }).click();
