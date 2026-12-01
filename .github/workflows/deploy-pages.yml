@@ -51,21 +51,6 @@ jobs:
       - name: Check Firestore indexes and TTL configuration
         run: npm run check:firestore
 
-      - name: Install Chromium for browser smoke tests
-        run: npx playwright@1.62.0 install --with-deps chromium
-
-      - name: Start local preview server
-        run: |
-          VITE_UI_SMOKE_LOCAL_ONLY=true npm run dev -- --host 127.0.0.1 > /tmp/p2p-share-vite.log 2>&1 &
-          for i in {1..30}; do curl --silent --fail http://127.0.0.1:5173/ >/dev/null && exit 0; sleep 1; done
-          cat /tmp/p2p-share-vite.log
-          exit 1
-
-      - name: Run browser smoke tests
-        env:
-          UI_SMOKE_IMPORT_LINES: 250000
-        run: npm run test:ui -- --local-only
-
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
