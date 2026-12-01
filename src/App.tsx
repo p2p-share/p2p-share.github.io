@@ -1018,10 +1018,9 @@ export function App() {
             } else {
               let finishedBlob: Blob;
               if (sink.bufferedChunks && sink.bufferedChunks.length > 0) {
-                const blobParts = sink.bufferedChunks.map(
-                  (chunk) => Uint8Array.from(chunk).buffer,
-                );
-                finishedBlob = new Blob(blobParts, { type: sink.file.type });
+                // Blob accepts typed-array parts directly. Avoid copying every
+                // decrypted chunk again just to turn it into an ArrayBuffer.
+                finishedBlob = new Blob(sink.bufferedChunks, { type: sink.file.type });
                 void putFile(session.roomId, sink.file.id, finishedBlob).catch(() => undefined);
               } else {
                 finishedBlob = await finishChunks(session.roomId, transferId, sink.file.id, sink.file.type);
@@ -3184,51 +3183,63 @@ async function sendFile(
     let offset = 0;
     let index = 0;
     let lastProgressAt = 0;
-    let batch: Array<{ bytes: Uint8Array; index: number; offset: number }> = [];
-    const flushBatch = async () => {
-      const prepared = await Promise.all(batch.map(async (item) => {
-        const [hash, encrypted] = await Promise.all([
-          chunkDigest(item.bytes),
-          encryptTransferChunk(item.bytes, transferKey, transferId, item.index),
-        ]);
-        return { ...item, hash, encrypted };
-      }));
-      batch = [];
-      for (const item of prepared) {
-        chunkDigests.push(item.hash);
-        await session.mesh.sendBinaryTo(target, {
-          type: "file-chunk-v2",
-          target,
-          transferId,
-          index: item.index,
-          offset: item.offset,
-          iv: item.encrypted.iv,
-          hash: item.hash,
-          startedAt,
-        }, item.encrypted.payload);
-        const transferred = item.offset + item.bytes.length;
-        const now = Date.now();
-        if (
-          now - lastProgressAt >= PROGRESS_UPDATE_INTERVAL_MS
-          || transferred === file.size
-        ) {
-          const elapsed = Math.max(0.25, (now - startedAt) / 1000);
-          updateTransfer(setTransfers, transferId, {
-            transferred,
-            bytesPerSecond: transferred / elapsed,
-            phase: "transferring",
-          });
-          lastProgressAt = now;
-        }
+    type PreparedChunk = {
+      bytes: Uint8Array;
+      index: number;
+      offset: number;
+      hash: string;
+      encrypted: Awaited<ReturnType<typeof encryptTransferChunk>>;
+    };
+    const pending: Array<Promise<PreparedChunk>> = [];
+    const sendPrepared = async (item: PreparedChunk) => {
+      chunkDigests.push(item.hash);
+      await session.mesh.sendBinaryTo(target, {
+        type: "file-chunk-v2",
+        target,
+        transferId,
+        index: item.index,
+        offset: item.offset,
+        iv: item.encrypted.iv,
+        hash: item.hash,
+        startedAt,
+      }, item.encrypted.payload);
+      const transferred = item.offset + item.bytes.length;
+      const now = Date.now();
+      if (
+        now - lastProgressAt >= PROGRESS_UPDATE_INTERVAL_MS
+        || transferred === file.size
+      ) {
+        const elapsed = Math.max(0.25, (now - startedAt) / 1000);
+        updateTransfer(setTransfers, transferId, {
+          transferred,
+          bytesPerSecond: transferred / elapsed,
+          phase: "transferring",
+        });
+        lastProgressAt = now;
       }
     };
-    for await (const bytes of streamBlobChunks(file, chunkSize)) {
-      batch.push({ bytes, index, offset });
+    // Keep a bounded crypto/read-ahead queue. The oldest prepared chunk is
+    // always sent first, preserving SCTP ordering while overlapping file reads
+    // and WebCrypto with network backpressure.
+    const chunks = streamBlobChunks(file, chunkSize)[Symbol.asyncIterator]();
+    let nextChunk = chunks.next();
+    while (true) {
+      const result = await nextChunk;
+      if (result.done) break;
+      nextChunk = chunks.next();
+      const bytes = result.value;
+      const item = { bytes, index, offset };
+      pending.push(Promise.all([
+        chunkDigest(bytes),
+        encryptTransferChunk(bytes, transferKey, transferId, index),
+      ]).then(([hash, encrypted]) => ({ ...item, hash, encrypted })));
       offset += bytes.length;
       index += 1;
-      if (batch.length >= TRANSFER_CRYPTO_PIPELINE) await flushBatch();
+      if (pending.length >= TRANSFER_CRYPTO_PIPELINE) {
+        await sendPrepared(await pending.shift()!);
+      }
     }
-    if (batch.length) await flushBatch();
+    while (pending.length) await sendPrepared(await pending.shift()!);
     await session.mesh.sendTo(target, {
       type: "file-end-v2",
       target,
