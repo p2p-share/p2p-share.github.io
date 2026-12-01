@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { basicSetup } from "codemirror";
-import { EditorState, type Extension } from "@codemirror/state";
-import { EditorView, keymap, lineNumbers } from "@codemirror/view";
+import { EditorState, StateField, type Extension, type RangeSet } from "@codemirror/state";
+import { Decoration, EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { defaultHighlightStyle, indentUnit, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
 import type { EditorThemeMode } from "../lib/appearance";
 import { indentSelection, selectAll } from "@codemirror/commands";
@@ -153,6 +153,39 @@ const editorPalettes: Record<EditorThemeMode, {
   },
 };
 
+const selectedLineDecoration = Decoration.line({ class: "cm-userSelectedLine" });
+const selectedLineField = StateField.define<RangeSet<Decoration>>({
+  create: (state) => selectedLineDecorations(state),
+  update: (decorations, transaction) => (
+    transaction.docChanged || transaction.selection
+      ? selectedLineDecorations(transaction.state)
+      : decorations
+  ),
+  provide: (field) => EditorView.decorations.from(field),
+});
+
+function selectedLineDecorations(state: EditorState): RangeSet<Decoration> {
+  const selectedLines = new Set<number>();
+  for (const range of state.selection.ranges) {
+    if (range.empty) continue;
+    const firstLine = state.doc.lineAt(range.from).number;
+    // A selection ending exactly at the start of a line belongs to the
+    // previous line. At the end of the document, keep the final line included.
+    const endPosition = range.to > range.from
+      && range.to < state.doc.length
+      && range.to === state.doc.lineAt(range.to).from
+      ? range.to - 1
+      : range.to;
+    const lastLine = state.doc.lineAt(endPosition).number;
+    for (let line = firstLine; line <= lastLine; line += 1) selectedLines.add(line);
+  }
+  return Decoration.set(
+    [...selectedLines]
+      .sort((a, b) => a - b)
+      .map((line) => selectedLineDecoration.range(state.doc.line(line).from)),
+  );
+}
+
 export function CodeEditor({
   text,
   language,
@@ -234,6 +267,16 @@ export function CodeEditor({
         ".cm-selectionBackground, ::selection": {
           backgroundColor: `${palette.selection} !important`,
         },
+        ".cm-line.cm-userSelectedLine": {
+          backgroundColor: `color-mix(in srgb, ${palette.selection} 24%, transparent)`,
+        },
+        ".cm-line.cm-userSelectedLine.cm-activeLine": {
+          backgroundColor: `color-mix(in srgb, ${palette.selection} 34%, transparent)`,
+        },
+        ".cm-line": {
+          paddingRight: "24px",
+          transition: "background-color 90ms ease-out",
+        },
         "&.cm-focused": { outline: "none" },
         ".cm-minimap-gutter": { opacity: "0.72" },
       },
@@ -304,6 +347,7 @@ export function CodeEditor({
           : [],
         largeDocument ? [] : languageExtension,
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+        selectedLineField,
         theme,
         updateListener,
         lineWrap ? EditorView.lineWrapping : [],
