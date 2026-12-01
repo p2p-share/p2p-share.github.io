@@ -56,7 +56,7 @@ jobs:
 
       - name: Start local preview server
         run: |
-          npm run dev -- --host 127.0.0.1 > /tmp/p2p-share-vite.log 2>&1 &
+          VITE_UI_SMOKE_LOCAL_ONLY=true npm run dev -- --host 127.0.0.1 > /tmp/p2p-share-vite.log 2>&1 &
           for i in {1..30}; do curl --silent --fail http://127.0.0.1:5173/ >/dev/null && exit 0; sleep 1; done
           cat /tmp/p2p-share-vite.log
           exit 1

@@ -660,10 +660,12 @@ export function App() {
         const roomId = invite?.roomId || params.get("room") || newRoomId();
         const record = await getRoom(roomId);
         let firebaseSecurity: FirebaseRoomSecurity | undefined;
-        try {
-          firebaseSecurity = await getFirebaseRoomSecurity(roomId);
-        } catch {
-          // The existing manual invite path remains available when Firebase is unreachable.
+        if (import.meta.env.VITE_UI_SMOKE_LOCAL_ONLY !== "true") {
+          try {
+            firebaseSecurity = await getFirebaseRoomSecurity(roomId);
+          } catch {
+            // The existing manual invite path remains available when Firebase is unreachable.
+          }
         }
         const requestedAccess = params.get("access");
         const access = requestedAccess === "read" ? "read" as const : requestedAccess === "edit" ? "edit" as const : undefined;
