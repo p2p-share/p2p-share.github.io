@@ -25,9 +25,27 @@ export type Presence = {
   name: string;
   color: string;
   lastSeen: number;
+  fileId?: string;
+  cursor?: { fileId: string; anchor: number; head: number };
+  quality?: "good" | "degraded" | "reconnecting";
   local?: boolean;
   owner?: boolean;
   access?: AccessMode;
+};
+
+export type PeerActivity = {
+  id: string;
+  peerId: string;
+  name: string;
+  action: "joined" | "active-file";
+  fileName?: string;
+  at: number;
+};
+
+export type RoomAnnouncement = {
+  text: string;
+  author: string;
+  at: number;
 };
 
 export type ChatMessage = {
@@ -121,10 +139,11 @@ export type Transfer = {
   direction: "send" | "receive";
   transferred: number;
   total: number;
-  status: "running" | "done" | "failed";
+  status: "queued" | "running" | "done" | "failed";
   error?: string;
   startedAt?: number;
   bytesPerSecond?: number;
   phase?: "negotiating" | "transferring" | "verifying";
   peerId?: string;
+  priority?: "high" | "normal" | "low";
 };

@@ -6,12 +6,25 @@ import {
   exportTransferKey,
   importTransferKey,
   MAX_TRANSFER_CHUNK_SIZE,
+  planTransferRanges,
   recommendedTransferChunkSize,
   streamBlobChunks,
   transferDigest,
 } from "../src/lib/fileTransfer";
 
 describe("encrypted direct file transfer", () => {
+  it("plans contiguous balanced ranges for parallel providers", () => {
+    expect(planTransferRanges(10, 3)).toEqual([
+      { startChunk: 0, endChunk: 4 },
+      { startChunk: 4, endChunk: 7 },
+      { startChunk: 7, endChunk: 10 },
+    ]);
+    expect(planTransferRanges(2, 5)).toEqual([
+      { startChunk: 0, endChunk: 1 },
+      { startChunk: 1, endChunk: 2 },
+    ]);
+    expect(planTransferRanges(0, 3)).toEqual([]);
+  });
   it("negotiates larger chunks without exceeding the peer SCTP message limit", () => {
     expect(recommendedTransferChunkSize()).toBe(60 * 1024);
     expect(recommendedTransferChunkSize(0)).toBe(MAX_TRANSFER_CHUNK_SIZE);

@@ -116,6 +116,15 @@ export class PeerMesh extends EventTarget {
     )];
   }
 
+  getPeerQuality(peerId: string): "good" | "degraded" | "reconnecting" {
+    const link = [...this.links.values()].find((candidate) => candidate.remotePeerId === peerId);
+    if (!link) return "reconnecting";
+    if (link.channel?.readyState !== "open") return "reconnecting";
+    if (link.pc.connectionState === "connected"
+      && ["connected", "completed"].includes(link.pc.iceConnectionState)) return "good";
+    return "degraded";
+  }
+
   private get routeCount() {
     return new Set(
       [...this.links.values(), ...this.offers.values()]
@@ -286,7 +295,7 @@ export class PeerMesh extends EventTarget {
     this.offerTimeouts.delete(offerId);
   }
 
-  async createInvite(locked: boolean, salt?: string, access: "edit" | "read" = "edit"): Promise<string> {
+  async createInvite(locked: boolean, salt?: string, access: "edit" | "read" = "edit", expiresAt?: number): Promise<string> {
     const offerId = crypto.randomUUID();
     const link = this.createConnection(offerId);
     const channel = link.pc.createDataChannel("sharecode", { ordered: true });
@@ -303,6 +312,7 @@ export class PeerMesh extends EventTarget {
       locked,
       access,
       salt,
+      ...(expiresAt ? { expiresAt } : {}),
       description: link.pc.localDescription!,
     });
   }
@@ -431,6 +441,7 @@ export class PeerMesh extends EventTarget {
   async acceptInvite(token: string): Promise<string> {
     const signal = await decodeSignal(token);
     if (signal.kind !== "invite" || signal.roomId !== this.roomId) throw new Error("Invite room mismatch.");
+    if (signal.expiresAt !== undefined && signal.expiresAt <= Date.now()) throw new Error("This invitation has expired.");
     const link = this.createConnection(signal.offerId, signal.inviter);
     await link.pc.setRemoteDescription(signal.description);
     await link.pc.setLocalDescription(await link.pc.createAnswer());
@@ -457,6 +468,15 @@ export class PeerMesh extends EventTarget {
     this.links.set(link.id, link);
     this.offers.delete(signal.offerId);
     this.clearOfferTimeout(signal.offerId);
+  }
+
+  async revokeInvite(token: string): Promise<void> {
+    const signal = await decodeSignal(token);
+    if (signal.kind !== "invite" || signal.roomId !== this.roomId) return;
+    const link = this.offers.get(signal.offerId);
+    if (!link) return;
+    link.pc.close();
+    this.removeLink(link, false);
   }
 
   async send(body: Record<string, unknown>): Promise<void> {

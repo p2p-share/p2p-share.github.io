@@ -10,6 +10,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:ui": "node scripts/ui-smoke.mjs",
+    "check:bundle": "node scripts/bundle-budget.mjs",
+    "check:firestore": "node scripts/check-firestore-config.mjs",
     "test:landing": "node scripts/landing-smoke.mjs",
     "test:routes": "node scripts/route-smoke.mjs",
     "test:turn": "node scripts/turn-smoke.mjs",

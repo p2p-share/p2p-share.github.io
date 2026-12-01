@@ -5,6 +5,23 @@ export const DEFAULT_TRANSFER_CHUNK_SIZE = 60 * 1024;
 export const MAX_TRANSFER_CHUNK_SIZE = 256 * 1024;
 const BINARY_PACKET_RESERVE = 8 * 1024;
 
+export type TransferRange = { startChunk: number; endChunk: number };
+
+export function planTransferRanges(totalChunks: number, providerCount: number): TransferRange[] {
+  if (!Number.isSafeInteger(totalChunks) || totalChunks <= 0) return [];
+  const count = Math.min(totalChunks, Math.max(1, Math.floor(providerCount) || 1));
+  const base = Math.floor(totalChunks / count);
+  const remainder = totalChunks % count;
+  const ranges: TransferRange[] = [];
+  let startChunk = 0;
+  for (let index = 0; index < count; index += 1) {
+    const size = base + (index < remainder ? 1 : 0);
+    ranges.push({ startChunk, endChunk: startChunk + size });
+    startChunk += size;
+  }
+  return ranges;
+}
+
 export function recommendedTransferChunkSize(maxMessageSize?: number) {
   if (maxMessageSize === 0) {
     return MAX_TRANSFER_CHUNK_SIZE;

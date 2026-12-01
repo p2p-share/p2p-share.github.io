@@ -10,6 +10,7 @@ export type InviteToken = {
   locked: boolean;
   access?: AccessMode;
   salt?: string;
+  expiresAt?: number;
   description: RTCSessionDescriptionInit;
 };
 

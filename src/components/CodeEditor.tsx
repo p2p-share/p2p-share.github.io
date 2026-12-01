@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { basicSetup } from "codemirror";
-import { EditorState, StateField, type Extension, type RangeSet } from "@codemirror/state";
-import { Decoration, EditorView, keymap, lineNumbers } from "@codemirror/view";
+import { EditorState, StateEffect, StateField, type Extension, type RangeSet } from "@codemirror/state";
+import { Decoration, EditorView, keymap, lineNumbers, WidgetType, type DecorationSet } from "@codemirror/view";
 import { defaultHighlightStyle, indentUnit, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
 import type { EditorThemeMode } from "../lib/appearance";
 import { indentSelection, selectAll } from "@codemirror/commands";
@@ -154,6 +154,46 @@ const editorPalettes: Record<EditorThemeMode, {
 };
 
 const selectedLineDecoration = Decoration.line({ class: "cm-userSelectedLine" });
+export type RemoteSelection = { peerId: string; name: string; color: string; anchor: number; head: number };
+const setRemoteSelections = StateEffect.define<RemoteSelection[]>();
+
+class RemoteCursorWidget extends WidgetType {
+  constructor(readonly name: string, readonly color: string) { super(); }
+  eq(other: RemoteCursorWidget) { return other.name === this.name && other.color === this.color; }
+  toDOM() {
+    const cursor = document.createElement("span");
+    cursor.className = "cm-remoteCursor";
+    cursor.style.borderColor = this.color;
+    cursor.title = `${this.name} is editing here`;
+    return cursor;
+  }
+  ignoreEvent() { return true; }
+}
+
+function remoteSelectionDecorations(state: EditorState, selections: RemoteSelection[]): DecorationSet {
+  const decorations = [];
+  for (const selection of selections) {
+    const anchor = Math.max(0, Math.min(state.doc.length, selection.anchor));
+    const head = Math.max(0, Math.min(state.doc.length, selection.head));
+    const from = Math.min(anchor, head);
+    const to = Math.max(anchor, head);
+    if (from !== to) {
+      decorations.push(Decoration.mark({ class: "cm-remoteSelection", attributes: { style: `background-color: color-mix(in srgb, ${selection.color} 24%, transparent)` } }).range(from, to));
+    }
+    decorations.push(Decoration.widget({ widget: new RemoteCursorWidget(selection.name, selection.color), side: head >= anchor ? 1 : -1 }).range(head));
+  }
+  return Decoration.set(decorations, true);
+}
+
+const remoteSelectionField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update: (decorations, transaction) => {
+    const effect = transaction.effects.find((item) => item.is(setRemoteSelections));
+    return effect ? remoteSelectionDecorations(transaction.state, effect.value) : decorations.map(transaction.changes);
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
+
 const selectedLineField = StateField.define<RangeSet<Decoration>>({
   create: (state) => selectedLineDecorations(state),
   update: (decorations, transaction) => (
@@ -204,6 +244,9 @@ export function CodeEditor({
   peerId,
   author,
   authorColor,
+  remoteSelections = [],
+  onSelectionChange,
+  followPeerId,
 }: {
   text: Y.Text;
   language: string;
@@ -222,8 +265,12 @@ export function CodeEditor({
   peerId: string;
   author: string;
   authorColor: string;
+  remoteSelections?: RemoteSelection[];
+  onSelectionChange?: (selection: { anchor: number; head: number }) => void;
+  followPeerId?: string;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<EditorView | undefined>(undefined);
   const [languageExtension, setLanguageExtension] = useState<Extension>([]);
 
   useEffect(() => {
@@ -283,6 +330,10 @@ export function CodeEditor({
       { dark: palette.dark },
     );
     const updateListener = EditorView.updateListener.of((update) => {
+      if (update.selectionSet && onSelectionChange) {
+        const range = update.state.selection.main;
+        onSelectionChange({ anchor: range.anchor, head: range.head });
+      }
       if (!update.docChanged || applyingRemote) return;
       text.doc?.transact(() => {
         let offset = 0;
@@ -348,12 +399,15 @@ export function CodeEditor({
         largeDocument ? [] : languageExtension,
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         selectedLineField,
+        remoteSelectionField,
         theme,
         updateListener,
         lineWrap ? EditorView.lineWrapping : [],
       ],
     });
     const view = new EditorView({ state, parent: hostRef.current });
+    viewRef.current = view;
+    if (remoteSelections.length) view.dispatch({ effects: setRemoteSelections.of(remoteSelections) });
     const commands = (event: Event) => {
       const command = (event as CustomEvent<string>).detail;
       if (command === "find") openSearchPanel(view);
@@ -383,8 +437,30 @@ export function CodeEditor({
       text.unobserve(observer);
       window.removeEventListener("p2p-editor-command", commands);
       view.destroy();
+      if (viewRef.current === view) viewRef.current = undefined;
     };
-  }, [text, languageExtension, dark, themeMode, fontSize, lineWrap, tabSize, keyBinding, minimap, readOnly, largeDocument, logs, fileId, fileName, peerId, author, authorColor]);
+  }, [text, languageExtension, dark, themeMode, fontSize, lineWrap, tabSize, keyBinding, minimap, readOnly, largeDocument, logs, fileId, fileName, peerId, author, authorColor, onSelectionChange]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: setRemoteSelections.of(remoteSelections),
+    });
+  }, [remoteSelections]);
+
+  useEffect(() => {
+    if (!followPeerId) return;
+    const target = remoteSelections.find((selection) => selection.peerId === followPeerId);
+    const view = viewRef.current;
+    if (!target || !view) return;
+    const position = Math.max(0, Math.min(view.state.doc.length, target.head));
+    view.dispatch({
+      selection: { anchor: position, head: position },
+      effects: EditorView.scrollIntoView(position, { y: "center" }),
+    });
+  }, [followPeerId, remoteSelections]);
+
 
   return <div className="editor-host" ref={hostRef} aria-label="Collaborative code editor" />;
 }

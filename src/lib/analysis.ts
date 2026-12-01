@@ -1,6 +1,6 @@
 import type { AnalysisReport } from "../types";
 
-type Pending = { resolve: (value: any) => void; reject: (reason: Error) => void };
+type Pending = { resolve: (value: unknown) => void; reject: (reason: Error) => void };
 let worker: Worker | undefined;
 const pending = new Map<string, Pending>();
 
@@ -20,7 +20,7 @@ function getWorker() {
 function request<T>(payload: Record<string, unknown>) {
   const id = crypto.randomUUID();
   return new Promise<T>((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    pending.set(id, { resolve: resolve as (value: unknown) => void, reject });
     getWorker().postMessage({ id, ...payload });
   });
 }

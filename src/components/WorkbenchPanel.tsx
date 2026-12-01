@@ -1,27 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AnalysisReport } from "../types";
 import type { ProjectFile } from "../lib/project";
+import { escapeHtml, isPreviewMessage, markdownHtml, removeUnsafeMarkupAttributes, sanitizeSvg } from "../lib/preview";
 import { Icon } from "./Icons";
 
 type Tool = "analysis" | "preview" | "utilities";
 type Viewport = "mobile" | "tablet" | "desktop";
-
-const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (character) => ({
-  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-}[character]!));
-
-function markdownHtml(source: string) {
-  return source.split(/\r?\n/).map((line) => {
-    const safe = escapeHtml(line)
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/\*([^*]+)\*/g, "<em>$1</em>");
-    const heading = safe.match(/^(#{1,6})\s+(.+)/);
-    if (heading) return `<h${heading[1].length}>${heading[2]}</h${heading[1].length}>`;
-    if (/^[-*]\s+/.test(safe)) return `<li>${safe.slice(2)}</li>`;
-    return safe ? `<p>${safe}</p>` : "<br>";
-  }).join("");
-}
 
 function csp() {
   return "default-src 'none'; img-src data: blob:; media-src data: blob:; style-src 'unsafe-inline'; script-src 'self' blob:; connect-src 'none'; font-src data:; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'";
@@ -59,6 +43,7 @@ function previewDocument(files: ProjectFile[], active: ProjectFile, javaScript: 
   const parser = new DOMParser();
   const documentNode = parser.parseFromString(raw, "text/html");
   documentNode.querySelectorAll("meta[http-equiv='Content-Security-Policy'], base, script").forEach((node) => node.remove());
+  removeUnsafeMarkupAttributes(documentNode);
   const policy = documentNode.createElement("meta");
   policy.httpEquiv = "Content-Security-Policy";
   policy.content = csp();
@@ -137,7 +122,7 @@ export function WorkbenchPanel({
 
   useEffect(() => {
     const receive = (event: MessageEvent) => {
-      if (event.source !== iframe.current?.contentWindow || event.data?.source !== "p2p-preview") return;
+      if (!isPreviewMessage(event, iframe.current?.contentWindow || null)) return;
       setConsoleLines((current) => [...current.slice(-199), {
         type: String(event.data.type),
         value: Array.isArray(event.data.values) ? event.data.values.join(" ") : "",
@@ -170,7 +155,7 @@ export function WorkbenchPanel({
     specialPreview = <div className="csv-scroll"><table><tbody>{rows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => rowIndex ? <td key={cellIndex}>{cell}</td> : <th key={cellIndex}>{cell}</th>)}</tr>)}</tbody></table></div>;
   }
   if (mode === "diff") specialPreview = <pre className="diff-view">{activeFile.content.split(/\r?\n/).map((line, index) => <span className={line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : line.startsWith("@@") ? "hunk" : ""} key={index}>{line}{"\n"}</span>)}</pre>;
-  if (mode === "svg" || mode === "mermaid") specialPreview = <iframe title={`${mode} preview`} sandbox="" referrerPolicy="no-referrer" srcDoc={`<!doctype html><meta http-equiv="Content-Security-Policy" content="${csp()}"><style>body{margin:16px;background:white;color:#111}svg{max-width:100%;height:auto}</style>${mode === "svg" ? activeFile.content : mermaidSvg}`} />;
+  if (mode === "svg" || mode === "mermaid") specialPreview = <iframe title={`${mode} preview`} sandbox="" referrerPolicy="no-referrer" srcDoc={`<!doctype html><meta http-equiv="Content-Security-Policy" content="${csp()}"><style>body{margin:16px;background:white;color:#111}svg{max-width:100%;height:auto}</style>${sanitizeSvg(mode === "svg" ? activeFile.content : mermaidSvg)}`} />;
 
   let regexResult = "";
   try {

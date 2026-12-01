@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import QRCode from "qrcode";
-import type { AccessMode, Presence } from "../types";
+import type { AccessMode, PeerActivity, Presence } from "../types";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icons";
 
@@ -132,6 +132,7 @@ export function ShareDialog({
   error,
   peerCount,
   peers,
+  activity,
   peerPolicies,
   currentAccess,
   canManagePeers,
@@ -151,19 +152,21 @@ export function ShareDialog({
   error: string;
   peerCount: number;
   peers: Presence[];
+  activity: PeerActivity[];
   peerPolicies: Map<string, AccessMode>;
   currentAccess: AccessMode;
   canManagePeers: boolean;
   roomLocked: boolean;
   onCreateInvite: (access: AccessMode, password?: string) => void;
   onResetInvite: () => void;
-  onChangePeerAccess: (peerId: string, access: AccessMode) => void;
+  onChangePeerAccess: (peerId: string, access: AccessMode, expiresAt?: number) => void;
   onJoin: () => void;
 }) {
   const [access, setAccess] = useState<AccessMode>("edit");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [passwordError, setPasswordError] = useState("");
+  const [peerExpiry, setPeerExpiry] = useState<Record<string, "never" | "hour" | "day">>({});
   const create = () => {
     if (password && password.length < 8) {
       setPasswordError("Use at least 8 characters for the room password.");
@@ -265,7 +268,7 @@ export function ShareDialog({
                 <Icon name="check" />
                 <div><strong>No response to paste</strong><span>Firebase exchanges temporary connection details; collaboration data still travels directly through WebRTC.</span></div>
               </div>
-              <button className="secondary-button invite-another-button" onClick={onResetInvite}><Icon name="plus" />Invite another peer</button>
+              <button className="secondary-button invite-another-button" onClick={onResetInvite}><Icon name="plus" />Revoke and create another invite</button>
             </>
           )}
 
@@ -293,17 +296,35 @@ export function ShareDialog({
                         </strong>
                         <span title={peer.peerId}>Peer {peer.peerId.slice(0, 8)}…</span>
                       </div>
-                      <span className="peer-connected-state"><i />Connected</span>
+                      <span className={`peer-connected-state ${peer.quality || "good"}`}><i />{peer.quality === "reconnecting" ? "Reconnecting" : peer.quality === "degraded" ? "Degraded" : "Connected"}</span>
                       {canManagePeers && !peer.local ? (
                         <label className="peer-access-control">
                           <span className="sr-only">Access for {peer.name}</span>
                           <select
                             aria-label={`Access for ${peer.name}`}
                             value={peerAccess}
-                            onChange={(event) => onChangePeerAccess(peer.peerId, event.target.value as AccessMode)}
+                            onChange={(event) => {
+                              const nextAccess = event.target.value as AccessMode;
+                              const expiry = peerExpiry[peer.peerId] || "never";
+                              const expiresAt = expiry === "hour"
+                                ? Date.now() + 60 * 60 * 1000
+                                : expiry === "day"
+                                ? Date.now() + 24 * 60 * 60 * 1000
+                                : undefined;
+                              onChangePeerAccess(peer.peerId, nextAccess, expiresAt);
+                            }}
                           >
                             <option value="edit">Can edit</option>
                             <option value="read">Read only</option>
+                          </select>
+                          <select
+                            aria-label={`Permission duration for ${peer.name}`}
+                            value={peerExpiry[peer.peerId] || "never"}
+                            onChange={(event) => setPeerExpiry((current) => ({ ...current, [peer.peerId]: event.target.value as "never" | "hour" | "day" }))}
+                          >
+                            <option value="never">No expiry</option>
+                            <option value="hour">1 hour</option>
+                            <option value="day">24 hours</option>
                           </select>
                         </label>
                       ) : (
@@ -314,6 +335,24 @@ export function ShareDialog({
                     </article>
                   );
                 })}
+              </div>
+            </section>
+          )}
+
+          {activity.length > 0 && (
+            <section className="peer-activity-history">
+              <div className="peer-manager-heading">
+                <strong>Recent room activity</strong>
+                <span>Recent peer joins and active-file changes on this browser.</span>
+              </div>
+              <div className="peer-activity-list">
+                {activity.slice(0, 8).map((entry) => (
+                  <div className="peer-activity-item" key={entry.id}>
+                    <i />
+                    <span><strong>{entry.name}</strong> {entry.action === "joined" ? "joined the room" : `opened ${entry.fileName || "a file"}`}</span>
+                    <time>{new Date(entry.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time>
+                  </div>
+                ))}
               </div>
             </section>
           )}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
 import * as Y from "yjs";
 import { ActivityPanel } from "./components/ActivityPanel";
 import { CallPanel } from "./components/CallPanel";
@@ -12,11 +12,9 @@ import { Icon } from "./components/Icons";
 import { LanguagePicker } from "./components/LanguagePicker";
 import { LandingPage } from "./components/LandingPage";
 import { ShareDialog } from "./components/ShareDialog";
-import { RunnerPanel } from "./components/RunnerPanel";
 import { ReviewPanel } from "./components/ReviewPanel";
 import { PublishPanel } from "./components/PublishPanel";
 import { ProjectPanel } from "./components/ProjectPanel";
-import { WorkbenchPanel } from "./components/WorkbenchPanel";
 import { CommandPalette, type Command } from "./components/CommandPalette";
 import { analyzeCode, formatCode } from "./lib/analysis";
 import {
@@ -29,9 +27,9 @@ import {
   type AppTheme,
   type EditorThemeMode,
 } from "./lib/appearance";
-import { CrossTabCoordinator, mergeRecentProject } from "./lib/crossTab";
+import { CrossTabCoordinator } from "./lib/crossTab";
 import { createSalt, decryptBytes, deriveRoomKey, encryptBytes } from "./lib/crypto";
-import { deleteFile, deleteRoom, finishChunks, getFile, getRoom, putChunk, putFile, putRoom } from "./lib/db";
+import { deleteFile, deleteRoom, deleteTransferChunks, deleteTransferState, finishChunks, getFile, getRoom, getSnapshots, getTransferStates, putChunk, putFile, putSnapshot, putTransferState } from "./lib/db";
 import { detectLanguage, documentFilename, documentStats, downloadText, filenameForLanguage, languageFromFilename } from "./lib/document";
 import { callTracks, mediaCaptureMessage } from "./lib/callMedia";
 import { streamUtf8Blob, type StreamImportProgress } from "./lib/largeImport";
@@ -70,7 +68,11 @@ import { requiresDisplayName } from "./lib/identity";
 import { loadIceServers } from "./lib/ice";
 import { emptyRunResult, runBrowserCode } from "./lib/runner";
 import type { InviteToken } from "./lib/signaling";
-import type { AccessMode, AnalysisReport, ChatMessage, CodeFileMeta, Presence, ProjectManifest, ReviewEntry, RoomRecord, RunResult, SharedFile, Transfer, VersionLog } from "./types";
+import { useRoomPersistence } from "./hooks/useRoomPersistence";
+
+const RunnerPanel = lazy(() => import("./components/RunnerPanel").then(({ RunnerPanel: panel }) => ({ default: panel })));
+const WorkbenchPanel = lazy(() => import("./components/WorkbenchPanel").then(({ WorkbenchPanel: panel }) => ({ default: panel })));
+import type { AccessMode, AnalysisReport, ChatMessage, CodeFileMeta, PeerActivity, Presence, ProjectManifest, ReviewEntry, RoomAnnouncement, RoomRecord, RunResult, SharedFile, Transfer, VersionLog } from "./types";
 
 type Session = {
   roomId: string;
@@ -114,16 +116,47 @@ type ConnectionLog = {
 type IncomingSink = {
   file: SharedFile;
   transferId: string;
-  writable?: any;
+  writable?: WritableFileLike;
   chain: Promise<void>;
   key?: CryptoKey;
   chunkDigests: string[];
   expectedIndex: number;
   receivedBytes: number;
   expectedChunks?: number;
+  chunkSize?: number;
+  fileHandle?: FileHandleLike;
   lastProgressAt: number;
   startedAt: number;
   bufferedChunks?: Uint8Array[];
+};
+
+type WritableFileLike = {
+  write(data: Uint8Array): Promise<void>;
+  close(): Promise<void>;
+  abort(reason?: unknown): Promise<void>;
+  seek?(position: number): Promise<void>;
+};
+
+type FileHandleLike = {
+  queryPermission?: (descriptor?: { mode?: "read" | "readwrite" }) => Promise<PermissionState>;
+  requestPermission?: (descriptor?: { mode?: "read" | "readwrite" }) => Promise<PermissionState>;
+  createWritable(): Promise<WritableFileLike>;
+};
+
+type FileSystemEntryLike = {
+  isFile?: boolean;
+  isDirectory?: boolean;
+  name?: string;
+  file?: (resolve: (file: File) => void, reject: (error: unknown) => void) => void;
+  createReader?: () => {
+    readEntries(resolve: (entries: FileSystemEntryLike[]) => void, reject: (error: unknown) => void): void;
+  };
+};
+
+type FileSystemPickerWindow = Window & {
+  showSaveFilePicker?: (options?: { suggestedName?: string }) => Promise<{
+    createWritable(): Promise<WritableFileLike>;
+  }>;
 };
 
 type InstallPromptEvent = Event & {
@@ -142,6 +175,7 @@ const MAX_EDITOR_FILE_SIZE = 512 * 1024 ** 2;
 const LARGE_DOCUMENT_THRESHOLD = 5 * 1024 ** 2;
 const FILE_CHUNK_SIZE = DEFAULT_TRANSFER_CHUNK_SIZE;
 const TRANSFER_CRYPTO_PIPELINE = 4;
+const MAX_ACTIVE_TRANSFERS = 3;
 const PROGRESS_UPDATE_INTERVAL_MS = 120;
 const STREAM_IMPORT_ORIGIN = "stream-import";
 const ROOM_PASSWORD_MARKER = "p2p-share-room-password-v1";
@@ -201,24 +235,26 @@ function updateTransfer(
 
 async function droppedProjectFiles(items: DataTransferItemList): Promise<File[]> {
   const files: File[] = [];
-  async function walk(entry: any, prefix = ""): Promise<void> {
+  async function walk(entry: FileSystemEntryLike, prefix = ""): Promise<void> {
     if (entry?.isFile) {
-      const file = await new Promise<File>((resolve, reject) => entry.file(resolve, reject));
+      if (!entry.file) return;
+      const file = await new Promise<File>((resolve, reject) => entry.file!(resolve, reject));
       Object.defineProperty(file, "webkitRelativePath", { configurable: true, value: `${prefix}${file.name}` });
       files.push(file);
       return;
     }
     if (entry?.isDirectory) {
+      if (!entry.createReader) return;
       const reader = entry.createReader();
       while (true) {
-        const batch = await new Promise<any[]>((resolve, reject) => reader.readEntries(resolve, reject));
+        const batch = await new Promise<FileSystemEntryLike[]>((resolve, reject) => reader.readEntries(resolve, reject));
         if (!batch.length) break;
         for (const child of batch) await walk(child, `${prefix}${entry.name}/`);
       }
     }
   }
   for (const item of Array.from(items)) {
-    const entry = (item as any).webkitGetAsEntry?.();
+    const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => FileSystemEntryLike | null }).webkitGetAsEntry?.();
     if (entry) await walk(entry);
     else {
       const file = item.getAsFile();
@@ -308,8 +344,6 @@ export function App() {
   const [analysisReport, setAnalysisReport] = useState<AnalysisReport>();
   const [analyzing, setAnalyzing] = useState(false);
   const [projectWarnings, setProjectWarnings] = useState<string[]>([]);
-  const [otherTabs, setOtherTabs] = useState(0);
-  const [saveLeader, setSaveLeader] = useState(true);
   const [importProgress, setImportProgress] = useState<{
     name: string;
     percent: number;
@@ -334,11 +368,21 @@ export function App() {
   const [stats, setStats] = useState({ lines: 1, words: 0, characters: 0 });
   const [peerCount, setPeerCount] = useState(0);
   const [presences, setPresences] = useState<Presence[]>([]);
+  const [peerActivity, setPeerActivity] = useState<PeerActivity[]>([]);
+  const knownPresenceRef = useRef(new Map<string, string | undefined>());
+  const [followPeerId, setFollowPeerId] = useState<string>();
+  const activeFileIdRef = useRef(activeFileId);
+  activeFileIdRef.current = activeFileId;
+  const localCursorRef = useRef({ anchor: 0, head: 0 });
   const [peerPolicies, setPeerPolicies] = useState<Map<string, AccessMode>>(new Map());
   const [accessOverride, setAccessOverride] = useState<AccessMode>();
   const ownerPeerId = useRef<string | undefined>(undefined);
   const [localFiles, setLocalFiles] = useState<Set<string>>(new Set());
   const [transfers, setTransfers] = useState<Transfer[]>([]);
+  const [transferLimitMbps, setTransferLimitMbps] = useState(() => Number(localStorage.getItem("sharecode:transfer-limit-mbps")) || 0);
+  const transfersRef = useRef<Transfer[]>([]);
+  transfersRef.current = transfers;
+  const pendingDownloadQueue = useRef<Array<{ file: SharedFile; transferId: string; priority: "high" | "normal" | "low" }>>([]);
   const [previewFile, setPreviewFile] = useState<{ file: SharedFile; blob: Blob }>();
   const [toast, setToast] = useState("");
   const [localStream, setLocalStream] = useState<MediaStream>();
@@ -354,8 +398,9 @@ export function App() {
     setCallOpen(true);
   }, []);
   const bootStarted = useRef(false);
-  const saveTimer = useRef<number | undefined>(undefined);
   const sinks = useRef(new Map<string, IncomingSink>());
+  const cancelledTransfers = useRef(new Set<string>());
+  const outgoingTransferKeys = useRef(new Map<string, CryptoKey>());
   // File objects are device-backed references. Their bytes are streamed on demand
   // and are not copied into browser memory or IndexedDB when shared.
   const fileSources = useRef(new Map<string, File>());
@@ -370,9 +415,15 @@ export function App() {
   const localColor = useMemo(() => palette[Math.floor(Math.random() * palette.length)], []);
   const activeText = session?.codeFiles.get(activeFileId) || session?.text;
   const activeMeta = session?.codeFileMeta.get(activeFileId);
+  const storedAccessExpiry = boot?.roomId ? Number(sessionStorage.getItem(`sharecode:access-expiry:${boot.roomId}`)) : NaN;
+  const storedAccess = boot?.roomId
+    ? (Number.isFinite(storedAccessExpiry) && storedAccessExpiry <= Date.now()
+      ? "read"
+      : sessionStorage.getItem(`p2p-share:access:${boot.roomId}`) as AccessMode | null)
+    : undefined;
   const accessMode: AccessMode = accessOverride || boot?.invite?.access
     || boot?.access
-    || (boot?.roomId ? sessionStorage.getItem(`p2p-share:access:${boot.roomId}`) as AccessMode : undefined)
+    || storedAccess
     || "edit";
   const isReadOnly = accessMode === "read";
   const accessModeRef = useRef(accessMode);
@@ -470,6 +521,24 @@ export function App() {
       setConnectionRestarting(false);
     }
   }, [addConnectionLog, connectionRestarting, session, showToast]);
+
+  const copyConnectionDiagnostics = useCallback(async () => {
+    if (!session) return;
+    const report = {
+      roomId: session.roomId,
+      online,
+      peerRoutes: peerCount,
+      browser: navigator.userAgent,
+      timestamp: new Date().toISOString(),
+      logs: connectionLogs.map(({ timestamp, level, message }) => ({ timestamp, level, message })),
+    };
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+      showToast("Connection diagnostics copied");
+    } catch {
+      showToast("Could not copy connection diagnostics");
+    }
+  }, [connectionLogs, online, peerCount, session, showToast]);
 
   const startSession = useCallback(
     async (bootState: BootState, key?: CryptoKey) => {
@@ -657,71 +726,6 @@ export function App() {
     })();
   }, [startSession]);
 
-  const persist = useCallback(
-    async (current = session) => {
-      if (!current || !recovery || !current.tabs.isLeader) return;
-      const update = Y.encodeStateAsUpdate(current.doc);
-      const cipher = await encryptBytes(update, current.key);
-      await putRoom({
-        roomId: current.roomId,
-        name: String(current.meta.get("name") || "untitled"),
-        language: String(current.meta.get("language") || "text"),
-        locked: current.locked,
-        salt: current.salt,
-        ...cipher,
-        modifiedAt: Date.now(),
-      });
-    },
-    [recovery, session],
-  );
-
-  useEffect(() => {
-    if (!session) return;
-    const redraw = () => setRevision((value) => value + 1);
-    const scheduleSave = (_update: Uint8Array, origin: unknown) => {
-      redraw();
-      if (origin !== "remote" && origin !== "cross-tab" && origin !== STREAM_IMPORT_ORIGIN) {
-        void session.mesh.send({ type: "y-update", update: bytesToBase64(_update) });
-      }
-      if (origin !== "cross-tab") session.tabs.sendUpdate(_update);
-      const recent = {
-        roomId: session.roomId,
-        name: String((session.meta.get("projectManifest") as ProjectManifest | undefined)?.name || session.meta.get("name") || "untitled"),
-        modifiedAt: Date.now(),
-      };
-      mergeRecentProject(recent);
-      session.tabs.announceRecent(recent);
-      if (!importInProgress.current) {
-        if (saveTimer.current) window.clearTimeout(saveTimer.current);
-        saveTimer.current = window.setTimeout(() => void persist(session), 350);
-      }
-    };
-    session.doc.on("update", scheduleSave);
-    session.files.observe(redraw);
-    const offTabs = session.tabs.on("tabs", (event) => {
-      setOtherTabs(event.detail.count);
-      setSaveLeader(event.detail.leader);
-    });
-    const offTabUpdate = session.tabs.on("update", (event) => Y.applyUpdate(session.doc, event.detail, "cross-tab"));
-    const offSnippet = session.tabs.on("snippet", (event) => {
-      void addProjectCandidates([event.detail]);
-      showToast(`Received ${event.detail.name} from another tab`);
-    });
-    const offRecent = session.tabs.on("recent", (event) => { mergeRecentProject(event.detail); });
-    const offAppUpdate = session.tabs.on("app-update", (event) => showToast(`p2p-share ${event.detail} is ready in another tab. Reload to update.`));
-    void persist(session);
-    return () => {
-      session.doc.off("update", scheduleSave);
-      session.files.unobserve(redraw);
-      offTabs();
-      offTabUpdate();
-      offSnippet();
-      offRecent();
-      offAppUpdate();
-      if (saveTimer.current) window.clearTimeout(saveTimer.current);
-    };
-  }, [persist, session, showToast]);
-
   const sessionTabs = session?.tabs;
   const sessionSignaling = session?.signaling;
   useEffect(() => {
@@ -771,6 +775,43 @@ export function App() {
 
   useEffect(() => {
     if (!session) return;
+    const cleanupTransferStorage = (transferId: string) =>
+      deleteTransferChunks(session.roomId, transferId).catch(() => undefined);
+    void getTransferStates(session.roomId).then((states) => {
+      states.forEach((state) => {
+        const file = session.files.get(state.fileId);
+        if (!file || file.size !== state.size || sinks.current.has(state.transferId)) return;
+        const sink: IncomingSink = {
+          file,
+          transferId: state.transferId,
+          chain: Promise.resolve(),
+          chunkDigests: [...state.chunkDigests],
+          expectedIndex: state.expectedIndex,
+          receivedBytes: state.receivedBytes,
+          expectedChunks: state.totalChunks,
+          chunkSize: state.chunkSize,
+          fileHandle: state.fileHandle,
+          lastProgressAt: 0,
+          startedAt: state.updatedAt,
+        };
+        sinks.current.set(state.transferId, sink);
+        setTransfers((current) => current.some((transfer) => transfer.id === state.transferId)
+          ? current
+          : [...current, {
+              id: state.transferId,
+              fileId: state.fileId,
+              name: state.name,
+              direction: "receive",
+              transferred: state.receivedBytes,
+              total: state.size,
+              status: "failed",
+              error: "Interrupted transfer can resume from the last verified chunk.",
+              startedAt: state.updatedAt,
+              phase: "transferring",
+              peerId: state.provider,
+            }]);
+      });
+    }).catch(() => undefined);
     const presencePayload = () => ({
         type: "presence",
         peerId: session.mesh.peerId,
@@ -778,6 +819,8 @@ export function App() {
         color: localColor,
         access: accessModeRef.current,
         owner: session.owner,
+        fileId: activeFileIdRef.current,
+        cursor: { fileId: activeFileIdRef.current, ...localCursorRef.current },
         seenAt: Date.now(),
       });
     const sendPresence = () => void session.mesh.sendToConnected(presencePayload());
@@ -836,7 +879,33 @@ export function App() {
             lastSeen: Number(body.seenAt),
             access: body.access === "read" ? "read" : "edit",
             owner: body.owner === true,
+            quality: session.mesh.getPeerQuality(origin),
+            fileId: typeof body.fileId === "string" ? body.fileId : undefined,
+            cursor: body.cursor && typeof body.cursor === "object"
+              ? {
+                  fileId: String((body.cursor as { fileId?: unknown }).fileId || ""),
+                  anchor: Number((body.cursor as { anchor?: unknown }).anchor) || 0,
+                  head: Number((body.cursor as { head?: unknown }).head) || 0,
+                }
+              : undefined,
           };
+          const wasKnown = knownPresenceRef.current.has(next.peerId);
+          const previousFileId = knownPresenceRef.current.get(next.peerId);
+          if (!wasKnown) {
+            const activity: PeerActivity = { id: crypto.randomUUID(), peerId: next.peerId, name: next.name, action: "joined", at: Date.now() };
+            setPeerActivity((current) => [activity, ...current].slice(0, 50));
+          } else if (next.fileId && previousFileId !== next.fileId) {
+            const activity: PeerActivity = {
+              id: crypto.randomUUID(),
+              peerId: next.peerId,
+              name: next.name,
+              action: "active-file",
+              fileName: session.codeFileMeta.get(next.fileId)?.name,
+              at: Date.now(),
+            };
+            setPeerActivity((current) => [activity, ...current].slice(0, 50));
+          }
+          knownPresenceRef.current.set(next.peerId, next.fileId);
           setPresences((current) => [
             ...current.filter((item) => item.peerId !== next.peerId),
             next,
@@ -851,6 +920,17 @@ export function App() {
           const nextAccess: AccessMode = body.access === "read" ? "read" : "edit";
           setAccessOverride(nextAccess);
           sessionStorage.setItem(`p2p-share:access:${session.roomId}`, nextAccess);
+          const expiresAt = Number(body.expiresAt);
+          if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
+            sessionStorage.setItem(`sharecode:access-expiry:${session.roomId}`, String(expiresAt));
+            window.setTimeout(() => {
+              if (Date.now() < expiresAt) return;
+              setAccessOverride("read");
+              sessionStorage.setItem(`p2p-share:access:${session.roomId}`, "read");
+              sessionStorage.removeItem(`sharecode:access-expiry:${session.roomId}`);
+              showToast("Your temporary edit permission expired.");
+            }, expiresAt - Date.now());
+          }
           showToast(nextAccess === "read" ? "The room owner changed your access to read only." : "The room owner granted edit access.");
           return;
         }
@@ -908,6 +988,11 @@ export function App() {
             origin,
             setTransfers,
             fileSources.current.get(String(body.fileId)),
+            () => cancelledTransfers.current.has(String(body.transferId)),
+            outgoingTransferKeys.current,
+            Number(body.resumeFrom) || 0,
+            Number(body.resumeChunkSize) || undefined,
+            transferLimitMbps,
           );
           return;
         }
@@ -933,6 +1018,25 @@ export function App() {
           }
           sink.key = await importTransferKey(String(body.key));
           sink.expectedChunks = totalChunks;
+          sink.chunkSize = chunkSize;
+          if (!sink.writable) {
+            await putTransferState({
+              roomId: session.roomId,
+              transferId,
+              fileId: sink.file.id,
+              name: sink.file.name,
+              type: sink.file.type,
+              size: sink.file.size,
+              provider: origin,
+              chunkSize,
+              totalChunks,
+              expectedIndex: sink.expectedIndex,
+              receivedBytes: sink.receivedBytes,
+              chunkDigests: sink.chunkDigests,
+              updatedAt: Date.now(),
+              fileHandle: sink.fileHandle as FileSystemFileHandle | undefined,
+            });
+          }
           updateTransfer(setTransfers, transferId, { phase: "transferring" });
           return;
         }
@@ -976,6 +1080,24 @@ export function App() {
             sink.chunkDigests.push(chunkHash);
             sink.expectedIndex += 1;
             sink.receivedBytes += bytes.length;
+            if (!sink.writable && (sink.expectedIndex % 4 === 0 || sink.expectedIndex === sink.expectedChunks)) {
+              await putTransferState({
+                roomId: session.roomId,
+                transferId,
+                fileId: sink.file.id,
+                name: sink.file.name,
+                type: sink.file.type,
+                size: sink.file.size,
+                provider: origin,
+                chunkSize: sink.chunkSize || Math.ceil(sink.file.size / (sink.expectedChunks || 1)),
+                totalChunks: sink.expectedChunks || 0,
+                expectedIndex: sink.expectedIndex,
+                receivedBytes: sink.receivedBytes,
+                chunkDigests: sink.chunkDigests,
+                updatedAt: Date.now(),
+                fileHandle: sink.fileHandle as FileSystemFileHandle | undefined,
+              });
+            }
             const now = Date.now();
             if (
               now - sink.lastProgressAt >= PROGRESS_UPDATE_INTERVAL_MS
@@ -992,8 +1114,11 @@ export function App() {
           }).catch(async (error) => {
             const message = error instanceof Error ? error.message : "Encrypted file transfer failed.";
             updateTransfer(setTransfers, transferId, { status: "failed", error: message });
-            sinks.current.delete(transferId);
-            if (sink.writable?.abort) await sink.writable.abort().catch(() => undefined);
+            if (sink.writable || cancelledTransfers.current.has(transferId)) {
+              sinks.current.delete(transferId);
+              await cleanupTransferStorage(transferId);
+              if (sink.writable?.abort) await sink.writable.abort().catch(() => undefined);
+            }
             await session.mesh.sendTo(origin, { type: "file-error", target: origin, transferId, message }).catch(() => undefined);
           });
           return;
@@ -1040,6 +1165,7 @@ export function App() {
               transferred: sink.file.size,
               phase: "verifying",
             });
+            await deleteTransferState(session.roomId, transferId);
             sinks.current.delete(transferId);
             await session.mesh.sendTo(origin, {
               type: "file-received",
@@ -1051,14 +1177,19 @@ export function App() {
           }).catch(async (error) => {
             const message = error instanceof Error ? error.message : "File verification failed.";
             updateTransfer(setTransfers, transferId, { status: "failed", error: message });
-            sinks.current.delete(transferId);
-            if (sink.writable?.abort) await sink.writable.abort().catch(() => undefined);
+            if (sink.writable || cancelledTransfers.current.has(transferId)) {
+              sinks.current.delete(transferId);
+              await cleanupTransferStorage(transferId);
+              if (sink.writable?.abort) await sink.writable.abort().catch(() => undefined);
+            }
             await session.mesh.sendTo(origin, { type: "file-error", target: origin, transferId, message }).catch(() => undefined);
           });
           return;
         }
         if (body.type === "file-received" && body.target === session.mesh.peerId) {
-          updateTransfer(setTransfers, String(body.transferId), {
+          const transferId = String(body.transferId);
+          outgoingTransferKeys.current.delete(transferId);
+          updateTransfer(setTransfers, transferId, {
             status: "done",
             phase: "verifying",
           });
@@ -1074,6 +1205,13 @@ export function App() {
             if (sink.writable) await sink.writable.write(bytes);
             else await putChunk(session.roomId, transferId, index, bytes);
             updateTransfer(setTransfers, transferId, { transferred: Number(body.offset) + bytes.length });
+          }).catch(async (error) => {
+            const message = error instanceof Error ? error.message : "File transfer storage failed.";
+            updateTransfer(setTransfers, transferId, { status: "failed", error: message });
+            sinks.current.delete(transferId);
+            await cleanupTransferStorage(transferId);
+            if (sink.writable?.abort) await sink.writable.abort().catch(() => undefined);
+            await session.mesh.sendTo(origin, { type: "file-error", target: origin, transferId, message }).catch(() => undefined);
           });
           return;
         }
@@ -1104,6 +1242,7 @@ export function App() {
               status: "done",
               transferred: sink.file.size,
             });
+            await deleteTransferState(session.roomId, transferId);
             sinks.current.delete(transferId);
             showToast(`${sink.file.name} received`);
           });
@@ -1117,8 +1256,24 @@ export function App() {
             status: "failed",
             error: String(body.message),
           });
-          sinks.current.delete(transferId);
+          if (sink?.writable || cancelledTransfers.current.has(transferId)) {
+            sinks.current.delete(transferId);
+            await cleanupTransferStorage(transferId);
+            await deleteTransferState(session.roomId, transferId);
+          }
           showToast(String(body.message));
+        }
+        if (body.type === "file-cancel" && body.target === session.mesh.peerId) {
+          const transferId = String(body.transferId);
+          cancelledTransfers.current.add(transferId);
+          outgoingTransferKeys.current.delete(transferId);
+          const sink = sinks.current.get(transferId);
+          if (sink?.writable?.abort) await sink.writable.abort().catch(() => undefined);
+          sinks.current.delete(transferId);
+          await cleanupTransferStorage(transferId);
+          await deleteTransferState(session.roomId, transferId);
+          updateTransfer(setTransfers, transferId, { status: "failed", error: "Transfer cancelled by the other peer." });
+          showToast("Transfer cancelled by the other peer");
         }
       })().catch((error) => {
         const message = error instanceof Error ? error.message : "Peer operation failed.";
@@ -1143,9 +1298,13 @@ export function App() {
       offMedia();
       offReconnect();
       window.clearInterval(heartbeat);
+      for (const [transferId, sink] of sinks.current) {
+        if (sink.writable || cancelledTransfers.current.has(transferId)) void cleanupTransferStorage(transferId);
+      }
+      sinks.current.clear();
       session.mesh.disconnect();
     };
-  }, [addConnectionLog, localColor, openCall, session, showToast]);
+  }, [addConnectionLog, localColor, openCall, session, showToast, transferLimitMbps]);
 
   useEffect(() => {
     if (!session) return;
@@ -1404,10 +1563,7 @@ export function App() {
     importCancelled.current = false;
     importInProgress.current = true;
     (document.activeElement as HTMLElement | null)?.blur();
-    if (saveTimer.current) {
-      window.clearTimeout(saveTimer.current);
-      saveTimer.current = undefined;
-    }
+    cancelPendingSave();
     setImportProgress({
       name: file.name,
       percent: 0,
@@ -1593,6 +1749,17 @@ export function App() {
     if (firstId) setActiveFileId(firstId);
     showToast(`${candidates.length.toLocaleString()} project ${candidates.length === 1 ? "file" : "files"} imported`);
   };
+
+  const isImporting = useCallback(() => importInProgress.current, []);
+  const redrawPersistence = useCallback(() => setRevision((value) => value + 1), []);
+  const { persist, otherTabs, saveLeader, cancelPendingSave } = useRoomPersistence({
+    session,
+    recovery,
+    isImporting,
+    onRedraw: redrawPersistence,
+    onSnippet: (project) => { void addProjectCandidates([project]); },
+    onToast: showToast,
+  });
 
   const importProjectFiles = async (list: FileList | File[]) => {
     if (isReadOnly) return;
@@ -2003,8 +2170,26 @@ export function App() {
     setCallError("");
   };
 
-  const downloadFile = async (file: SharedFile) => {
+  const downloadFile = async (file: SharedFile, queuedTransferId?: string, bypassQueue = false) => {
     if (!session) return;
+    if (!bypassQueue && transfersRef.current.filter((transfer) => transfer.status === "running").length >= MAX_ACTIVE_TRANSFERS) {
+      const transferId = queuedTransferId || crypto.randomUUID();
+      pendingDownloadQueue.current.push({ file, transferId, priority: "normal" });
+      setTransfers((current) => [...current.filter((transfer) => transfer.id !== transferId), {
+        id: transferId,
+        fileId: file.id,
+        name: file.name,
+        direction: "receive",
+        transferred: 0,
+        total: file.size,
+        status: "queued",
+        startedAt: Date.now(),
+        phase: "negotiating",
+        priority: "normal",
+      }]);
+      showToast(`${file.name} added to the transfer queue`);
+      return;
+    }
     const sizeError = sharedFileSizeError(file.size);
     if (sizeError) {
       showToast(`${file.name}: ${sizeError}`);
@@ -2021,34 +2206,66 @@ export function App() {
       return;
     }
     const providers = file.providers?.length ? file.providers : [file.owner];
-    const provider = providers.find((peerId) => session.mesh.isPeerConnected(peerId))
-      || providers.find((peerId) => peerId !== session.mesh.peerId);
+    const priorTransfer = transfersRef.current.find((item) =>
+      item.fileId === file.id
+      && item.direction === "receive"
+      && item.status === "failed"
+      && sinks.current.has(item.id)
+      && !sinks.current.get(item.id)?.writable,
+    );
+    const resumeProvider = priorTransfer?.peerId && session.mesh.isPeerConnected(priorTransfer.peerId)
+      ? priorTransfer.peerId
+      : undefined;
+    const resumableSink = resumeProvider && priorTransfer ? sinks.current.get(priorTransfer.id) : undefined;
+    const candidates = [
+      ...(resumeProvider ? [resumeProvider] : []),
+      ...providers.filter((peerId) => peerId !== session.mesh.peerId && peerId !== resumeProvider),
+    ];
+    const connectCandidate = async (candidate: string) => {
+      if (session.mesh.isPeerConnected(candidate)) return candidate;
+      await session.mesh.createPeerOffer(candidate);
+      if (!await session.mesh.waitForPeer(candidate, 20_000)) throw new Error("Provider route timed out.");
+      return candidate;
+    };
+    let provider: string | undefined;
+    try {
+      // Race a small bounded set so a stale provider cannot delay a healthy one.
+      provider = await Promise.any(candidates.slice(0, 3).map(connectCandidate));
+    } catch {
+      provider = undefined;
+    }
     if (!provider) {
       showToast("No peer with this file is online. Try again when a provider reconnects.");
       return;
     }
-    if (!session.mesh.isPeerConnected(provider)) {
-      try {
-        await session.mesh.createPeerOffer(provider);
-        if (!await session.mesh.waitForPeer(provider, 20_000)) {
-          showToast("The file provider could not establish a direct route. Try another provider.");
-          return;
-        }
-      } catch (error) {
-        showToast(error instanceof Error ? error.message : "Could not open a direct route to the file provider.");
-        return;
-      }
+    if (!resumableSink && priorTransfer) {
+      sinks.current.delete(priorTransfer.id);
+      await deleteTransferChunks(session.roomId, priorTransfer.id);
     }
-    const transferId = crypto.randomUUID();
-    let writable: any;
+    const transferId = priorTransfer?.id || queuedTransferId || crypto.randomUUID();
+    let writable: WritableFileLike | undefined;
+    let fileHandle: FileHandleLike | undefined = resumableSink?.fileHandle;
     const requiresDirectDisk = file.size > MAX_BUFFERED_DOWNLOAD_SIZE;
-    if (requiresDirectDisk && !("showSaveFilePicker" in window)) {
+    if (requiresDirectDisk && !fileHandle && !("showSaveFilePicker" in window)) {
       showToast("Files over 256 MB require Chrome or Edge desktop so they can stream directly to disk.");
       return;
     }
-    if ("showSaveFilePicker" in window) {
+    const pickerWindow = window as FileSystemPickerWindow;
+    if (resumableSink && fileHandle) {
+      const permission = await fileHandle.queryPermission?.({ mode: "readwrite" });
+      const granted = permission === "granted" || !fileHandle.requestPermission
+        || await fileHandle.requestPermission({ mode: "readwrite" }) === "granted";
+      if (!granted) {
+        showToast("Permission to resume the selected download was denied.");
+        return;
+      }
+      writable = await fileHandle.createWritable();
+      if (writable.seek) await writable.seek(resumableSink.receivedBytes);
+      resumableSink.writable = writable;
+    } else if (!resumableSink && pickerWindow.showSaveFilePicker) {
       try {
-        const handle = await (window as any).showSaveFilePicker({ suggestedName: file.name });
+        const handle = await pickerWindow.showSaveFilePicker({ suggestedName: file.name });
+        fileHandle = handle;
         writable = await handle.createWritable();
       } catch (error) {
         if ((error as DOMException).name === "AbortError") return;
@@ -2058,25 +2275,32 @@ export function App() {
         }
       }
     }
-    sinks.current.set(transferId, {
-      file,
-      transferId,
-      writable,
-      chain: Promise.resolve(),
-      chunkDigests: [],
-      expectedIndex: 0,
-      receivedBytes: 0,
-      lastProgressAt: 0,
-      startedAt: Date.now(),
-    });
+    if (resumableSink) {
+      resumableSink.startedAt = Date.now();
+      resumableSink.lastProgressAt = 0;
+    } else {
+      sinks.current.set(transferId, {
+        file,
+        transferId,
+        writable,
+        chain: Promise.resolve(),
+        chunkDigests: [],
+        expectedIndex: 0,
+        receivedBytes: 0,
+        fileHandle,
+        lastProgressAt: 0,
+        startedAt: Date.now(),
+      });
+    }
+    const resumeFrom = resumableSink?.expectedIndex || 0;
     setTransfers((current) => [
-      ...current,
+      ...current.filter((item) => item.id !== transferId),
       {
         id: transferId,
         fileId: file.id,
         name: file.name,
         direction: "receive",
-        transferred: 0,
+        transferred: resumableSink?.receivedBytes || 0,
         total: file.size,
         status: "running",
         startedAt: Date.now(),
@@ -2089,14 +2313,56 @@ export function App() {
       target: provider,
       fileId: file.id,
       transferId,
+      resumeFrom,
+      resumeChunkSize: resumableSink?.chunkSize,
     });
     window.setTimeout(() => {
-      setTransfers((current) => current.map((transfer) => {
-        if (transfer.id !== transferId || transfer.status !== "running" || transfer.phase !== "negotiating") return transfer;
-        sinks.current.delete(transferId);
-        return { ...transfer, status: "failed", error: "The provider did not acknowledge the direct transfer. Try another connected provider." };
-      }));
+      const transfer = transfersRef.current.find((item) => item.id === transferId);
+      if (transfer?.status !== "running" || transfer.phase !== "negotiating") return;
+      void cancelTransfer(transferId, "The provider did not acknowledge the direct transfer.");
     }, 45_000);
+  };
+
+  useEffect(() => {
+    if (!session || !pendingDownloadQueue.current.length) return;
+    const active = transfersRef.current.filter((transfer) => transfer.status === "running").length;
+    if (active >= MAX_ACTIVE_TRANSFERS) return;
+    pendingDownloadQueue.current.sort((a, b) => ({ high: 0, normal: 1, low: 2 }[a.priority] - { high: 0, normal: 1, low: 2 }[b.priority]));
+    const next = pendingDownloadQueue.current.shift();
+    if (!next) return;
+    void downloadFile(next.file, next.transferId, true);
+  }, [session, transfers]);
+
+  const cancelTransfer = async (transferId: string, reason = "Transfer cancelled.") => {
+    const transfer = transfersRef.current.find((item) => item.id === transferId);
+    if (!transfer || !["queued", "running"].includes(transfer.status)) return;
+    if (transfer.status === "queued") {
+      pendingDownloadQueue.current = pendingDownloadQueue.current.filter((item) => item.transferId !== transferId);
+      updateTransfer(setTransfers, transferId, { status: "failed", error: reason });
+      showToast(reason);
+      return;
+    }
+    cancelledTransfers.current.add(transferId);
+    outgoingTransferKeys.current.delete(transferId);
+    const sink = sinks.current.get(transferId);
+    if (sink?.writable?.abort) await sink.writable.abort().catch(() => undefined);
+    sinks.current.delete(transferId);
+    await deleteTransferChunks(session?.roomId || "", transferId);
+    await deleteTransferState(session?.roomId || "", transferId);
+    updateTransfer(setTransfers, transferId, { status: "failed", error: reason });
+    if (session && transfer.peerId && session.mesh.isPeerConnected(transfer.peerId)) {
+      await session.mesh.sendTo(transfer.peerId, {
+        type: "file-cancel",
+        target: transfer.peerId,
+        transferId,
+      }).catch(() => undefined);
+    }
+    showToast(reason);
+  };
+
+  const setTransferPriority = (transferId: string, priority: "high" | "normal" | "low") => {
+    pendingDownloadQueue.current = pendingDownloadQueue.current.map((item) => item.transferId === transferId ? { ...item, priority } : item);
+    updateTransfer(setTransfers, transferId, { priority });
   };
 
   const previewSharedFile = async (file: SharedFile) => {
@@ -2156,6 +2422,83 @@ export function App() {
     return () => window.removeEventListener("keydown", handleShortcut);
   }, [activeMeta, activeText, session, showToast]);
 
+  const createLocalSnapshot = async () => {
+    if (!session || !recovery) {
+      showToast("Enable Local recovery before creating snapshots.");
+      return;
+    }
+    const name = window.prompt("Snapshot name", `Snapshot ${new Date().toLocaleString()}`)?.trim();
+    if (!name) return;
+    try {
+      const cipher = await encryptBytes(Y.encodeStateAsUpdate(session.doc), session.key);
+      await putSnapshot({
+        roomId: session.roomId,
+        snapshotId: crypto.randomUUID(),
+        name,
+        ...cipher,
+        createdAt: Date.now(),
+      });
+      showToast(`Snapshot “${name}” saved locally`);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "Could not save the local snapshot.");
+    }
+  };
+
+  const restoreLocalSnapshot = async () => {
+    if (!session || !recovery) {
+      showToast("Enable Local recovery before restoring snapshots.");
+      return;
+    }
+    try {
+      const snapshots = (await getSnapshots(session.roomId)).sort((a, b) => b.createdAt - a.createdAt);
+      if (!snapshots.length) {
+        showToast("No local snapshots exist for this room.");
+        return;
+      }
+      const listing = snapshots.map((snapshot, index) => `${index + 1}. ${snapshot.name} (${new Date(snapshot.createdAt).toLocaleString()})`).join("\n");
+      const selected = Number.parseInt(window.prompt(`Choose a snapshot number:\n\n${listing}`, "1") || "", 10);
+      const snapshot = Number.isInteger(selected) ? snapshots[selected - 1] : undefined;
+      if (!snapshot) return;
+      if (!window.confirm(`Restore “${snapshot.name}”? Current collaborative changes will be replaced for every peer.`)) return;
+      const update = await decryptBytes({ payload: snapshot.payload, iv: snapshot.iv }, session.key);
+      Y.applyUpdate(session.doc, update, "snapshot-restore");
+      showToast(`Restored “${snapshot.name}”`);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "Could not restore the local snapshot.");
+    }
+  };
+
+  const postRoomAnnouncement = () => {
+    if (!session?.owner) {
+      showToast("Only the room owner can post announcements.");
+      return;
+    }
+    const text = window.prompt("Room announcement")?.trim();
+    if (!text) return;
+    session.meta.set("announcement", {
+      text: text.slice(0, 280),
+      author: localNameRef.current,
+      at: Date.now(),
+    } satisfies RoomAnnouncement);
+    showToast("Room announcement posted");
+  };
+
+  const announceCursor = useCallback((selection: { anchor: number; head: number }) => {
+    localCursorRef.current = selection;
+    if (!session) return;
+    void session.mesh.sendToConnected({
+      type: "presence",
+      peerId: session.mesh.peerId,
+      name: localNameRef.current,
+      color: localColor,
+      access: accessModeRef.current,
+      owner: session.owner,
+      fileId: activeFileIdRef.current,
+      cursor: { fileId: activeFileIdRef.current, ...selection },
+      seenAt: Date.now(),
+    });
+  }, [localColor, session]);
+
   const commands = useMemo<Command[]>(() => [
     { id: "find", label: "Find and replace", detail: "Search text or regular expressions in the active file", shortcut: "Ctrl F", run: () => window.dispatchEvent(new CustomEvent("p2p-editor-command", { detail: "find" })) },
     { id: "format", label: "Format active file", detail: "Use the browser worker formatter", shortcut: "Shift Alt F", run: () => void formatActiveFile() },
@@ -2166,7 +2509,11 @@ export function App() {
     { id: "files", label: "Share files", detail: "Upload, preview, request, and monitor direct peer transfers", run: () => setFilesOpen(true) },
     { id: "share", label: "Invite a peer", detail: "Create editable or read-only invite links and QR codes", run: () => setShareOpen(true) },
     { id: "settings", label: "Editor settings", detail: "Theme, font, tab width, minimap and keybindings", run: () => setSecurityOpen(true) },
-  ], [activeMeta, activeText, isReadOnly, session, tabSize]);
+    { id: "connection-logs", label: "Open connection diagnostics", detail: "Inspect connection logs and copy a diagnostic report", run: () => setConnectionLogsOpen(true) },
+    { id: "snapshot-create", label: "Create local snapshot", detail: "Save an encrypted restore point in this browser", run: () => void createLocalSnapshot() },
+    { id: "snapshot-restore", label: "Restore local snapshot", detail: "Choose an encrypted local room restore point", run: () => void restoreLocalSnapshot() },
+    { id: "announcement", label: "Post room announcement", detail: "Show a short message to everyone in this room", run: postRoomAnnouncement },
+  ], [activeMeta, activeText, createLocalSnapshot, formatActiveFile, isReadOnly, postRoomAnnouncement, restoreLocalSnapshot, runAnalysis, session, tabSize]);
 
   const navigateToRoom = (value: string, password?: string) => {
     const input = value.trim();
@@ -2268,6 +2615,7 @@ export function App() {
     return total + Math.max(recordedSize, text.length);
   }, 0);
   const manifest = session.meta.get("projectManifest") as ProjectManifest;
+  const announcement = session.meta.get("announcement") as RoomAnnouncement | undefined;
   // Workbench tools require complete strings. Keep those copies out of the
   // normal editor render path, especially while a large import is streaming.
   const projectFiles = workbenchOpen
@@ -2275,6 +2623,23 @@ export function App() {
     : [];
   const activeProjectFile = projectFiles.find((file) => file.id === activeFileId) || projectFiles[0];
   const sharedFiles = [...session.files.values()].sort((a, b) => b.addedAt - a.addedAt);
+  const activePeerNames = new Map<string, string[]>();
+  presences.forEach((presence) => {
+    if (!presence.fileId) return;
+    activePeerNames.set(presence.fileId, [
+      ...(activePeerNames.get(presence.fileId) || []),
+      presence.name,
+    ]);
+  });
+  const remoteSelections = presences
+    .filter((presence) => presence.cursor?.fileId === activeFileId && presence.peerId !== session.mesh.peerId)
+    .map((presence) => ({
+      peerId: presence.peerId,
+      name: presence.name,
+      color: presence.color,
+      anchor: presence.cursor!.anchor,
+      head: presence.cursor!.head,
+    }));
   const allPresence: Presence[] = [
     {
       peerId: session.mesh.peerId,
@@ -2287,6 +2652,8 @@ export function App() {
     },
     ...presences,
   ];
+
+  const connectionStatus = !online ? "Offline" : peerCount ? "Connected" : "Connecting";
 
   return (
     <div
@@ -2315,20 +2682,25 @@ export function App() {
         <div className="topbar-actions">
           <div className="presence-stack" aria-label={`${peerCount} direct peer routes`}>
             {allPresence.slice(0, 4).map((presence) => (
-              <span
+              <button
                 key={presence.peerId}
                 className="avatar"
                 title={`${presence.name}${presence.local ? " (you)" : ""}`}
                 style={{ background: presence.color }}
+                aria-label={presence.local ? `${presence.name} (you)` : `Follow ${presence.name}`}
+                aria-pressed={followPeerId === presence.peerId}
+                onClick={() => setFollowPeerId(presence.local || followPeerId === presence.peerId ? undefined : presence.peerId)}
               >
                 {presence.name.slice(0, 1).toUpperCase()}
-              </span>
+              </button>
             ))}
           </div>
           <div className="connection-status-group">
             <button className="status-pill" onClick={() => setShareOpen(true)}>
               <span className={`status-dot ${peerCount ? "online" : ""}`} />
-              {peerCount ? `${peerCount} ${peerCount === 1 ? "route" : "routes"}` : "Connecting"}
+              {connectionStatus === "Connected"
+                ? `${peerCount} ${peerCount === 1 ? "route" : "routes"}`
+                : connectionStatus}
             </button>
             <button
               className="icon-button connection-log-button"
@@ -2339,6 +2711,9 @@ export function App() {
               <Icon name="history" />
             </button>
           </div>
+          <button className="icon-button mobile-command-button" onClick={() => setCommandOpen(true)} aria-label="Open command palette" title="Command palette">
+            <Icon name="search" />
+          </button>
           <div className="desktop-tools">
             <button className="icon-button top-icon" onClick={() => setFilesOpen((value) => !value)} aria-label="Open direct file sharing" aria-pressed={filesOpen} title="Share files">
               <Icon name="attachment" />
@@ -2404,6 +2779,14 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {announcement?.text && (
+        <aside className="room-announcement" role="status">
+          <span className="room-announcement-mark"><Icon name="globe" /></span>
+          <span><strong>{announcement.author}</strong> · {announcement.text}</span>
+          {session.owner && <button className="text-button" onClick={() => session.meta.delete("announcement")}>Dismiss for everyone</button>}
+        </aside>
+      )}
 
       <input
         ref={importInput}
@@ -2488,6 +2871,13 @@ export function App() {
           onDownload={(file) => void downloadFile(file)}
           onPreview={(file) => void previewSharedFile(file)}
           onShare={(file) => void shareFileInvite(file)}
+          onCancelTransfer={(transfer) => void cancelTransfer(transfer.id)}
+          transferLimitMbps={transferLimitMbps}
+          onTransferLimitChange={(limit) => {
+            setTransferLimitMbps(limit);
+            localStorage.setItem("sharecode:transfer-limit-mbps", String(limit));
+          }}
+          onSetTransferPriority={setTransferPriority}
           onRemove={(file) => {
             if (isReadOnly) return;
             session.files.delete(file.id);
@@ -2515,6 +2905,7 @@ export function App() {
               createProjectFile();
             }}
             onRemove={deleteProjectFile}
+            activePeerNames={activePeerNames}
           />
           <div className="editor-toolbar">
             <button className={`mobile-files ${projectOpen ? "active" : ""}`} aria-pressed={projectOpen} onClick={() => setProjectOpen((value) => !value)}>
@@ -2551,6 +2942,7 @@ export function App() {
               <button className={reviewOpen ? "active" : ""} onClick={() => setReviewOpen(true)} aria-label="Code review" aria-pressed={reviewOpen}><Icon name="review" /></button>
               <button onClick={openCall} aria-label="Room call"><Icon name="video" /></button>
               <button className={publishOpen ? "active" : ""} onClick={() => setPublishOpen(true)} aria-label="Publish code" aria-pressed={publishOpen}><Icon name="publish" /></button>
+              <button className={workbenchOpen ? "active" : ""} onClick={() => setWorkbenchOpen((value) => !value)} aria-label="Developer workbench" aria-pressed={workbenchOpen}><Icon name="braces" /></button>
             </div>
             <span className="toolbar-spacer" />
             <button className="toolbar-action" disabled={isReadOnly || Boolean(importProgress)} onClick={() => importInput.current?.click()} title="Import a code or text file into the collaborative editor">
@@ -2581,6 +2973,9 @@ export function App() {
             peerId={session.mesh.peerId}
             author={localName}
             authorColor={localColor}
+            remoteSelections={remoteSelections}
+            onSelectionChange={announceCursor}
+            followPeerId={followPeerId}
           />
           {importProgress && (
             <div className="import-progress" role="status" aria-live="polite">
@@ -2603,13 +2998,15 @@ export function App() {
               )}
             </div>
           )}
-          <RunnerPanel
-            open={runnerOpen}
-            language={language}
-            result={session.runner.get("result") as RunResult | undefined}
-            onRun={(stdin) => void runCode(stdin)}
-            onClose={() => setRunnerOpen(false)}
-          />
+          <Suspense fallback={runnerOpen ? <div className="panel-loading" role="status">Loading code runner…</div> : null}>
+            <RunnerPanel
+              open={runnerOpen}
+              language={language}
+              result={session.runner.get("result") as RunResult | undefined}
+              onRun={(stdin) => void runCode(stdin)}
+              onClose={() => setRunnerOpen(false)}
+            />
+          </Suspense>
           <footer className="editor-statusbar">
             <span className={`network-state ${online ? "online" : "offline"}`}>
               <span />
@@ -2625,23 +3022,25 @@ export function App() {
           </footer>
         </main>
         {activeProjectFile && (
-          <WorkbenchPanel
-            open={workbenchOpen}
-            files={projectFiles}
-            activeFile={activeProjectFile}
-            report={analysisReport}
-            analyzing={analyzing}
-            onAnalyze={() => void runAnalysis()}
-            onFormat={() => void formatActiveFile()}
-            onApplyText={(value) => {
-              if (isReadOnly || !activeText) return;
-              session.doc.transact(() => {
-                if (activeText.length) activeText.delete(0, activeText.length);
-                if (value) activeText.insert(0, value);
-              }, "utility");
-            }}
-            onClose={() => setWorkbenchOpen(false)}
-          />
+          <Suspense fallback={workbenchOpen ? <div className="panel-loading" role="status">Loading workbench…</div> : null}>
+            <WorkbenchPanel
+              open={workbenchOpen}
+              files={projectFiles}
+              activeFile={activeProjectFile}
+              report={analysisReport}
+              analyzing={analyzing}
+              onAnalyze={() => void runAnalysis()}
+              onFormat={() => void formatActiveFile()}
+              onApplyText={(value) => {
+                if (isReadOnly || !activeText) return;
+                session.doc.transact(() => {
+                  if (activeText.length) activeText.delete(0, activeText.length);
+                  if (value) activeText.insert(0, value);
+                }, "utility");
+              }}
+              onClose={() => setWorkbenchOpen(false)}
+            />
+          </Suspense>
         )}
         <ChatPanel
           open={chatOpen}
@@ -2791,21 +3190,24 @@ export function App() {
         error={shareError}
         peerCount={peerCount}
         peers={allPresence}
+        activity={peerActivity}
         peerPolicies={peerPolicies}
         currentAccess={accessMode}
         canManagePeers={session.owner}
         roomLocked={session.locked}
         onCreateInvite={(access, invitePassword) => void createInvite(access, invitePassword)}
         onResetInvite={() => {
+          if (inviteLink) void session.mesh.revokeInvite(inviteLink).catch(() => undefined);
           setInviteLink("");
           setShareError("");
         }}
-        onChangePeerAccess={(peerId, nextAccess) => {
+        onChangePeerAccess={(peerId, nextAccess, expiresAt) => {
           setPeerPolicies((current) => new Map(current).set(peerId, nextAccess));
           void session.mesh.sendTo(peerId, {
             type: "access-change",
             target: peerId,
             access: nextAccess,
+            ...(expiresAt ? { expiresAt } : {}),
           }).catch((error) => showToast(error instanceof Error ? error.message : "Could not update peer access."));
         }}
         onJoin={() => void joinInvite()}
@@ -2820,14 +3222,23 @@ export function App() {
       >
         <div className="dialog-body connection-log-dialog">
           <div className="connection-log-toolbar">
-            <span className={`connection-summary ${peerCount ? "connected" : ""}`}>
+            <span className={`connection-summary ${connectionStatus === "Connected" ? "connected" : ""}`}>
               <span className="status-dot" />
-              {peerCount ? `${peerCount} connected ${peerCount === 1 ? "route" : "routes"}` : "Waiting for peer routes"}
+              {connectionStatus === "Offline"
+                ? "Offline · editing locally"
+                : peerCount
+                ? `${peerCount} connected ${peerCount === 1 ? "route" : "routes"}`
+                : "Waiting for peer routes"}
             </span>
-            <button className="primary-button" onClick={() => void restartConnection()} disabled={connectionRestarting}>
-              <Icon name="refresh" />
-              {connectionRestarting ? "Restarting…" : "Restart connection"}
-            </button>
+            <div className="connection-log-actions">
+              <button className="secondary-button" onClick={() => void copyConnectionDiagnostics()}>
+                Copy diagnostics
+              </button>
+              <button className="primary-button" onClick={() => void restartConnection()} disabled={connectionRestarting}>
+                <Icon name="refresh" />
+                {connectionRestarting ? "Restarting…" : "Restart connection"}
+              </button>
+            </div>
           </div>
           <div className="connection-log-list" role="log" aria-live="polite" aria-label="Connection activity">
             {!connectionLogs.length && <p className="empty-state">No connection activity has been recorded yet.</p>}
@@ -3137,6 +3548,11 @@ async function sendFile(
   target: string,
   setTransfers: React.Dispatch<React.SetStateAction<Transfer[]>>,
   source?: Blob,
+  isCancelled?: () => boolean,
+  transferKeys?: Map<string, CryptoKey>,
+  resumeFrom = 0,
+  resumeChunkSize?: number,
+  bandwidthLimitMbps = 0,
 ) {
   const file = source || await getFile(session.roomId, fileId);
   const meta = session.files.get(fileId);
@@ -3157,7 +3573,7 @@ async function sendFile(
       fileId,
       name: meta.name,
       direction: "send",
-      transferred: 0,
+      transferred: Math.min(file.size, resumeFrom * (session.mesh.recommendedFileChunkSize(target) || FILE_CHUNK_SIZE)),
       total: file.size,
       status: "running",
       startedAt: Date.now(),
@@ -3166,9 +3582,15 @@ async function sendFile(
     },
   ]);
   try {
+    const ensureActive = () => {
+      if (isCancelled?.()) throw new DOMException("Transfer cancelled.", "AbortError");
+    };
     const startedAt = Date.now();
-    const transferKey = await createTransferKey();
-    const chunkSize = session.mesh.recommendedFileChunkSize(target) || FILE_CHUNK_SIZE;
+    const rateStartedAt = performance.now();
+    let sentBytes = 0;
+    const transferKey = transferKeys?.get(transferId) || await createTransferKey();
+    transferKeys?.set(transferId, transferKey);
+    const chunkSize = resumeChunkSize || session.mesh.recommendedFileChunkSize(target) || FILE_CHUNK_SIZE;
     const totalChunks = Math.ceil(file.size / chunkSize);
     await session.mesh.sendTo(target, {
       type: "file-start",
@@ -3192,6 +3614,7 @@ async function sendFile(
     };
     const pending: Array<Promise<PreparedChunk>> = [];
     const sendPrepared = async (item: PreparedChunk) => {
+      ensureActive();
       chunkDigests.push(item.hash);
       await session.mesh.sendBinaryTo(target, {
         type: "file-chunk-v2",
@@ -3203,6 +3626,13 @@ async function sendFile(
         hash: item.hash,
         startedAt,
       }, item.encrypted.payload);
+      ensureActive();
+      sentBytes += item.bytes.length;
+      if (bandwidthLimitMbps > 0) {
+        const targetElapsedMs = sentBytes / (bandwidthLimitMbps * 125_000) * 1_000;
+        const waitMs = targetElapsedMs - (performance.now() - rateStartedAt);
+        if (waitMs > 0) await new Promise((resolve) => window.setTimeout(resolve, waitMs));
+      }
       const transferred = item.offset + item.bytes.length;
       const now = Date.now();
       if (
@@ -3229,6 +3659,12 @@ async function sendFile(
       nextChunk = chunks.next();
       const bytes = result.value;
       const item = { bytes, index, offset };
+      if (index < resumeFrom) {
+        chunkDigests.push(await chunkDigest(bytes));
+        offset += bytes.length;
+        index += 1;
+        continue;
+      }
       pending.push(Promise.all([
         chunkDigest(bytes),
         encryptTransferChunk(bytes, transferKey, transferId, index),
@@ -3240,6 +3676,7 @@ async function sendFile(
       }
     }
     while (pending.length) await sendPrepared(await pending.shift()!);
+    ensureActive();
     await session.mesh.sendTo(target, {
       type: "file-end-v2",
       target,
@@ -3261,7 +3698,9 @@ async function sendFile(
   } catch (error) {
     const message = error instanceof Error ? error.message : "The file transfer failed.";
     updateTransfer(setTransfers, transferId, { status: "failed", error: message });
-    await session.mesh.sendTo(target, { type: "file-error", target, transferId, message }).catch(() => undefined);
+    if (!isCancelled?.()) {
+      await session.mesh.sendTo(target, { type: "file-error", target, transferId, message }).catch(() => undefined);
+    }
     throw error;
   }
 }

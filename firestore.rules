@@ -12,6 +12,46 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/rooms/$(roomId)/participants/$(peerId)).data.uid == request.auth.uid;
     }
 
+    function validParticipant(data) {
+      return data.keys().hasOnly(["uid", "name", "ring", "joinedAt", "lastSeen"])
+        && data.uid is string
+        && data.name is string
+        && data.name.size() <= 80
+        && data.ring is number
+        && data.ring >= 0
+        && data.ring < 1
+        && data.joinedAt is timestamp
+        && data.lastSeen is timestamp;
+    }
+
+    function validSignal(data) {
+      return data.keys().hasOnly([
+          "senderPeerId",
+          "targetPeerId",
+          "type",
+          "payload",
+          "createdAt",
+          "expiresAt"
+        ])
+        && data.senderPeerId is string
+        && data.senderPeerId.size() <= 80
+        && data.targetPeerId is string
+        && data.targetPeerId.size() <= 80
+        && data.senderPeerId != data.targetPeerId
+        && data.type in ["offer", "answer"]
+        && data.payload.keys().hasOnly(["offerId", "description"])
+        && data.payload.offerId is string
+        && data.payload.offerId.size() <= 100
+        && data.payload.description.keys().hasOnly(["type", "sdp"])
+        && data.payload.description.type in ["offer", "answer"]
+        && data.payload.description.sdp is string
+        && data.payload.description.sdp.size() <= 100000
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp
+        && data.expiresAt > request.time
+        && data.expiresAt <= request.time + duration.value(30, 'm');
+    }
+
     match /rooms/{roomId} {
       allow create: if signedIn()
         && request.resource.data.hostUid == request.auth.uid;
@@ -23,10 +63,15 @@ service cloud.firestore {
       match /participants/{peerId} {
         allow read: if signedIn();
         allow create: if signedIn()
-          && request.resource.data.uid == request.auth.uid;
+          && request.resource.data.uid == request.auth.uid
+          && validParticipant(request.resource.data);
         allow update: if signedIn()
           && resource.data.uid == request.auth.uid
-          && request.resource.data.uid == resource.data.uid;
+          && request.resource.data.uid == resource.data.uid
+          && validParticipant(request.resource.data)
+          && request.resource.data.joinedAt == resource.data.joinedAt
+          && request.resource.data.lastSeen >= resource.data.lastSeen
+          && request.time >= resource.data.lastSeen + duration.value(5, 's');
         allow delete: if signedIn()
           && (
             resource.data.uid == request.auth.uid
@@ -38,17 +83,7 @@ service cloud.firestore {
         allow read: if ownsParticipant(roomId, resource.data.targetPeerId);
         allow create: if signedIn()
           && ownsParticipant(roomId, request.resource.data.senderPeerId)
-          && request.resource.data.type in ["offer", "answer"]
-          && request.resource.data.keys().hasOnly([
-            "senderPeerId",
-            "targetPeerId",
-            "type",
-            "payload",
-            "createdAt",
-            "expiresAt"
-          ])
-          && request.resource.data.payload.description.sdp is string
-          && request.resource.data.payload.description.sdp.size() <= 100000;
+          && validSignal(request.resource.data);
         allow delete: if ownsParticipant(roomId, resource.data.targetPeerId)
           || ownsParticipant(roomId, resource.data.senderPeerId);
         allow update: if false;

@@ -42,6 +42,10 @@ export function FilesPanel({
   onPreview,
   onShare,
   onRemove,
+  onCancelTransfer,
+  transferLimitMbps,
+  onTransferLimitChange,
+  onSetTransferPriority,
   onClearTransfers,
   onClose,
 }: {
@@ -57,6 +61,10 @@ export function FilesPanel({
   onPreview: (file: SharedFile) => void;
   onShare: (file: SharedFile) => void;
   onRemove: (file: SharedFile) => void;
+  onCancelTransfer: (transfer: Transfer) => void;
+  transferLimitMbps: number;
+  onTransferLimitChange: (limit: number) => void;
+  onSetTransferPriority: (transferId: string, priority: "high" | "normal" | "low") => void;
   onClearTransfers: () => void;
   onClose: () => void;
 }) {
@@ -71,7 +79,8 @@ export function FilesPanel({
     return true;
   }), [files, filter, localFiles, query]);
   const activeTransfers = transfers.filter((transfer) => transfer.status === "running");
-  const recentTransfers = transfers.filter((transfer) => transfer.status !== "running").slice(-5).reverse();
+  const queuedTransfers = transfers.filter((transfer) => transfer.status === "queued");
+  const recentTransfers = transfers.filter((transfer) => !["running", "queued"].includes(transfer.status)).slice(-5).reverse();
   const totalSize = files.reduce((total, file) => total + file.size, 0);
 
   return (
@@ -138,7 +147,7 @@ export function FilesPanel({
           const percent = transfer?.total ? Math.min(100, transfer.transferred / transfer.total * 100) : 0;
           return (
             <article className="file-row enhanced" key={file.id}>
-              <button className="file-main" onClick={() => localFiles.has(file.id) ? onPreview(file) : onDownload(file)} disabled={!providerOnline || transfer?.status === "running"}>
+              <button className="file-main" onClick={() => localFiles.has(file.id) ? onPreview(file) : onDownload(file)} disabled={!providerOnline || transfer?.status === "running" || transfer?.status === "queued"}>
                 <span className={`file-icon ${fileKind(file).toLowerCase()}`}><Icon name="file" /></span>
                 <span className="file-details">
                   <strong title={file.name}>{file.name}</strong>
@@ -151,12 +160,13 @@ export function FilesPanel({
               <span className="file-actions">
                 {localFiles.has(file.id) && <button onClick={() => onPreview(file)} aria-label={`Preview ${file.name}`} title="Preview"><Icon name="eye" /></button>}
                 <button onClick={() => onShare(file)} aria-label={`Share ${file.name}`} title="Share file invite"><Icon name="share" /></button>
-                <button disabled={!providerOnline || transfer?.status === "running"} onClick={() => onDownload(file)} aria-label={localFiles.has(file.id) ? `Download ${file.name}` : `Request ${file.name}`} title={transfer?.status === "failed" ? "Retry transfer" : "Download"}><Icon name={transfer?.status === "failed" ? "refresh" : "download"} /></button>
+                <button disabled={!providerOnline || transfer?.status === "running" || transfer?.status === "queued"} onClick={() => onDownload(file)} aria-label={localFiles.has(file.id) ? `Download ${file.name}` : `Request ${file.name}`} title={transfer?.status === "failed" ? "Retry transfer" : "Download"}><Icon name={transfer?.status === "failed" ? "refresh" : "download"} /></button>
+                {(transfer?.status === "running" || transfer?.status === "queued") && <button onClick={() => onCancelTransfer(transfer)} aria-label={`Cancel transfer of ${file.name}`} title="Cancel transfer"><Icon name="x" /></button>}
                 {canRemove && <button className="danger" onClick={() => onRemove(file)} aria-label={`Remove ${file.name}`} title="Remove from room"><Icon name="trash" /></button>}
               </span>
               {transfer && (
                 <div className={`file-transfer-inline ${transfer.status}`}>
-                  <span>{transfer.status === "running" ? `${transfer.direction === "send" ? "Sending" : "Receiving"} ${Math.round(percent)}%${transferDetail(transfer) ? ` · ${transferDetail(transfer)}` : ""}` : transfer.status === "done" ? "Transfer complete · encrypted and verified" : transfer.error || "Transfer failed"}</span>
+                  <span>{transfer.status === "queued" ? "Queued for transfer" : transfer.status === "running" ? `${transfer.direction === "send" ? "Sending" : "Receiving"} ${Math.round(percent)}%${transferDetail(transfer) ? ` · ${transferDetail(transfer)}` : ""}` : transfer.status === "done" ? "Transfer complete · encrypted and verified" : transfer.error || "Transfer failed"}</span>
                   {transfer.status === "running" && <strong>{formatBytes(transfer.transferred)} / {formatBytes(transfer.total)}</strong>}
                   <div><i style={{ width: `${transfer.status === "done" ? 100 : percent}%` }} /></div>
                 </div>
@@ -166,10 +176,39 @@ export function FilesPanel({
         })}
       </div>
 
-      {(activeTransfers.length > 0 || recentTransfers.length > 0) && (
+      {(activeTransfers.length > 0 || queuedTransfers.length > 0 || recentTransfers.length > 0) && (
         <div className="transfer-tray">
-          <div><strong>{activeTransfers.length ? `${activeTransfers.length} simultaneous direct stream${activeTransfers.length === 1 ? "" : "s"}` : "Recent transfers"}</strong>{!activeTransfers.length && <button onClick={onClearTransfers}>Clear</button>}</div>
+          <div>
+            <strong>{activeTransfers.length ? `${activeTransfers.length} simultaneous direct stream${activeTransfers.length === 1 ? "" : "s"}` : queuedTransfers.length ? `${queuedTransfers.length} queued transfer${queuedTransfers.length === 1 ? "" : "s"}` : "Recent transfers"}</strong>
+            <span className="transfer-tray-controls">
+              <label>Send speed
+                <select aria-label="Outgoing transfer speed limit" value={transferLimitMbps} onChange={(event) => onTransferLimitChange(Number(event.target.value))}>
+                  <option value="0">Unlimited</option>
+                  <option value="5">5 Mbps</option>
+                  <option value="10">10 Mbps</option>
+                  <option value="25">25 Mbps</option>
+                  <option value="50">50 Mbps</option>
+                </select>
+              </label>
+              {!activeTransfers.length && !queuedTransfers.length && <button onClick={onClearTransfers}>Clear</button>}
+            </span>
+          </div>
           {activeTransfers.map((transfer) => <span key={transfer.id}><Icon name={transfer.direction === "send" ? "upload" : "download"} />{transfer.name}<b>{transfer.phase === "verifying" ? "verifying" : `${Math.round(transfer.transferred / transfer.total * 100)}%`}</b></span>)}
+          {queuedTransfers.map((transfer) => (
+            <span className="queued" key={transfer.id}>
+              <Icon name="download" />{transfer.name}
+              <select
+                aria-label={`Priority for ${transfer.name}`}
+                value={transfer.priority || "normal"}
+                onChange={(event) => onSetTransferPriority(transfer.id, event.target.value as "high" | "normal" | "low")}
+              >
+                <option value="high">High</option>
+                <option value="normal">Normal</option>
+                <option value="low">Low</option>
+              </select>
+              <b>queued</b>
+            </span>
+          ))}
           {!activeTransfers.length && recentTransfers.slice(0, 2).map((transfer) => <span className={transfer.status} key={transfer.id}><Icon name={transfer.status === "done" ? "check" : "refresh"} />{transfer.name}<b>{transfer.status}</b></span>)}
         </div>
       )}

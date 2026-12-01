@@ -237,6 +237,8 @@ textarea:focus-visible {
   background: var(--hover);
 }
 
+.mobile-command-button { display: none; }
+
 .icon-button,
 .small-button,
 .status-pill,
@@ -364,6 +366,15 @@ textarea:focus-visible {
   border-radius: 50%;
   font-size: 11px;
   font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.avatar:hover,
+.avatar[aria-pressed="true"] {
+  transform: translateY(-2px);
+  box-shadow: 0 0 0 2px var(--accent);
 }
 
 .workspace {
@@ -371,6 +382,36 @@ textarea:focus-visible {
   display: flex;
   min-width: 0;
 }
+
+.room-announcement {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 34px;
+  padding: 6px 16px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  font-size: 12px;
+}
+
+.room-announcement > span:nth-child(2) {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-announcement-mark {
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+}
+
+.room-announcement-mark svg { width: 14px; height: 14px; }
+
+.room-announcement ~ .workspace { height: calc(100% - 96px); }
 
 .files-panel {
   width: 0;
@@ -813,6 +854,18 @@ textarea:focus-visible {
   overflow: hidden;
 }
 
+.panel-loading {
+  display: grid;
+  place-items: center;
+  min-width: min(360px, 100%);
+  min-height: 180px;
+  padding: 24px;
+  color: var(--muted);
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+  font-size: 12px;
+}
+
 .editor-host .cm-editor,
 .editor-host .cm-scroller {
   height: 100%;
@@ -910,6 +963,12 @@ textarea:focus-visible {
   gap: 7px;
 }
 
+.connection-log-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .connection-log-toolbar .primary-button svg {
   width: 14px;
   height: 14px;
@@ -958,6 +1017,54 @@ textarea:focus-visible {
 
 .connection-log-entry.success .connection-log-marker { background: var(--green); }
 .connection-log-entry.error .connection-log-marker { background: #e14b3b; }
+
+.transfer-tray-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.transfer-tray-controls label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.transfer-tray-controls select {
+  max-width: 98px;
+  padding: 3px 5px;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font-size: 10px;
+}
+
+.transfer-tray > span.queued select {
+  max-width: 72px;
+  margin-left: auto;
+  padding: 2px 4px;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 9px;
+}
+
+.editor-host .cm-remoteSelection {
+  border-radius: 2px;
+}
+
+.editor-host .cm-remoteCursor {
+  display: inline-block;
+  height: 1.35em;
+  margin-left: -1px;
+  border-left: 2px solid;
+  vertical-align: text-bottom;
+  pointer-events: none;
+}
 
 .stack {
   display: flex;
@@ -2164,6 +2271,9 @@ textarea:focus-visible {
   font-size: 8px;
 }
 
+.peer-connected-state.degraded { color: #d97706; }
+.peer-connected-state.reconnecting { color: #e14b3b; }
+
 .peer-connected-state i {
   width: 6px;
   height: 6px;
@@ -2183,6 +2293,15 @@ textarea:focus-visible {
   font-size: 9px;
 }
 
+.peer-access-control {
+  display: flex;
+  gap: 4px;
+}
+
+.peer-access-control select + select {
+  min-width: 72px;
+}
+
 .peer-access-badge {
   min-width: 64px;
   padding: 5px 7px;
@@ -2197,6 +2316,37 @@ textarea:focus-visible {
   color: var(--blue);
   background: color-mix(in srgb, var(--blue) 10%, transparent);
 }
+
+.peer-activity-history {
+  display: grid;
+  gap: 9px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.peer-activity-list {
+  display: grid;
+  gap: 5px;
+}
+
+.peer-activity-item {
+  display: grid;
+  grid-template-columns: 7px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.peer-activity-item i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.peer-activity-item strong { color: var(--text); }
+.peer-activity-item time { color: var(--faint); font-size: 10px; }
 
 @media (max-width: 560px) {
   .peer-detail-card {
@@ -2298,9 +2448,19 @@ textarea:focus-visible {
     height: 34px;
   }
 
+  .mobile-command-button {
+    display: grid;
+    flex: 0 0 34px;
+  }
+
   .connection-log-toolbar {
     align-items: stretch;
     flex-direction: column;
+  }
+
+  .connection-log-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
   }
 
   .connection-log-toolbar .primary-button {
@@ -3265,6 +3425,17 @@ textarea:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.code-file-tabs .tab-peer-count {
+  min-width: 15px;
+  padding: 1px 4px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-radius: 999px;
+  font-size: 8px;
+  line-height: 1.2;
+  text-align: center;
 }
 
 .code-file-tabs svg {
@@ -4509,11 +4680,18 @@ body,
     display: flex;
     gap: 3px;
     margin-left: auto;
+    max-width: 54vw;
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex: 0 1 auto;
   }
 
+  .mobile-editor-actions::-webkit-scrollbar { display: none; }
+
   .mobile-editor-actions button {
-    width: 29px;
-    height: 29px;
+    width: 36px;
+    min-width: 36px;
+    height: 36px;
     display: grid;
     place-items: center;
     color: var(--muted);

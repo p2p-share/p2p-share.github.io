@@ -178,6 +178,7 @@ export class FirebaseSignaling {
     const inbox = query(
       collection(roomRef, "signals"),
       where("targetPeerId", "==", this.mesh.peerId),
+      where("expiresAt", ">", Timestamp.fromMillis(Date.now())),
     );
     this.unsubscribers.push(onSnapshot(inbox, (snapshot) => {
       for (const change of snapshot.docChanges()) {

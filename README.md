@@ -201,11 +201,16 @@ npm run build
 
 The production build uses root-relative assets and copies the compiled SPA entry to `404.html`. This is the GitHub Pages fallback that lets a first visit to `/teZAT6` boot the room while retaining the clean URL. This repository targets the root user site `https://p2p-share.github.io`; change the Vite base and `<base>` element before deploying under a repository subpath.
 
-After changing `firestore.rules`, deploy the signaling rules separately:
+After changing `firestore.rules` or `firestore.indexes.json`, deploy the signaling rules and indexes separately:
 
 ```bash
-firebase deploy --only firestore:rules
+firebase deploy --only firestore:rules,firestore:indexes
 ```
+
+The index configuration also enables Firestore TTL cleanup for expired rooms,
+stale participants, and temporary signaling records. TTL deletion is managed by
+Firestore after deployment and is eventually consistent; clients still filter
+expired signaling records and remove stale participants opportunistically.
 
 The current rules allow signed-in clients to remove participant records only after they have been stale for ten minutes. This distributed cleanup prevents abandoned participant documents from permanently occupying bounded discovery queries.
 

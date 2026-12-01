@@ -3,7 +3,10 @@ import { chromium } from "playwright-core";
 const localOnly = globalThis.process.argv.includes("--local-only");
 
 const browser = await chromium.launch({
-  executablePath: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  executablePath: globalThis.process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+    || (globalThis.process.platform === "win32"
+      ? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+      : chromium.executablePath()),
   headless: true,
   args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
 });
@@ -37,6 +40,14 @@ async function exercise(viewport, label) {
     }
     await page.getByLabel("Privacy settings").click();
     const settings = page.getByRole("dialog", { name: "Settings & privacy" });
+    await page.keyboard.press("Escape");
+    await settings.waitFor({ state: "hidden" });
+    await page.getByLabel("Privacy settings").click();
+    const focusableCount = await settings.locator('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])').count();
+    for (let index = 0; index < focusableCount + 1; index += 1) await page.keyboard.press("Tab");
+    if (!await settings.evaluate((dialog) => dialog.contains(globalThis.document.activeElement))) {
+      throw new Error("Dialog focus escaped while tabbing through settings.");
+    }
     await settings.getByRole("radio", { name: "Dark" }).click();
     await settings.getByRole("radio", { name: "coral buttons" }).click();
     await settings.getByLabel("Editor theme").selectOption("forest");
@@ -47,6 +58,9 @@ async function exercise(viewport, label) {
       throw new Error("Button colour theme did not preview immediately.");
     }
     await settings.getByRole("button", { name: "Save settings" }).click();
+    if (!await page.getByLabel("Privacy settings").evaluate((button) => button === globalThis.document.activeElement)) {
+      throw new Error("Dialog focus was not restored to the settings trigger.");
+    }
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.getByLabel("Collaborative code editor").waitFor({ timeout: 30_000 });
     if (!await app.evaluate((element) => element.classList.contains("dark"))
