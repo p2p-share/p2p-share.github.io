@@ -178,11 +178,15 @@ export class FirebaseSignaling {
     const inbox = query(
       collection(roomRef, "signals"),
       where("targetPeerId", "==", this.mesh.peerId),
-      where("expiresAt", ">", Timestamp.fromMillis(Date.now())),
     );
     this.unsubscribers.push(onSnapshot(inbox, (snapshot) => {
       for (const change of snapshot.docChanges()) {
         if (change.type !== "added") continue;
+        const expiresAt = change.doc.data().expiresAt;
+        if (typeof expiresAt?.toMillis === "function" && expiresAt.toMillis() <= Date.now()) {
+          void deleteDoc(change.doc.ref).catch(() => undefined);
+          continue;
+        }
         void this.consumeSignal(change.doc.ref, change.doc.data() as Signal);
       }
     }, (error) => this.mesh.reportError(`Automatic signaling failed: ${error.message}`)));

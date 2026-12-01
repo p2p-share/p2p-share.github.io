@@ -1,4 +1,6 @@
-const CACHE_NAME = "p2p-share-shell-v3";
+// Bump this whenever the deployed shell changes so browsers do not retain an
+// older HTML/asset graph after a GitHub Pages release.
+const CACHE_NAME = "p2p-share-shell-v4";
 const APP_SHELL = [
   "./",
   "./index.html",
