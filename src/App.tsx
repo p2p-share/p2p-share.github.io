@@ -680,7 +680,7 @@ export function App() {
           sessionStorage.removeItem(`p2p-share:access:${roomId}`);
           sessionStorage.removeItem(`sharecode:access-expiry:${roomId}`);
         }
-        const access = requestedAccess === "read" ? "read" as const : requestedAccess === "edit" ? "edit" as const : undefined;
+        const access: AccessMode = requestedAccess === "read" ? "read" : "edit";
         const owner = firebaseSecurity?.isOwner === true
           || sessionStorage.getItem(`p2p-share:created-room:${roomId}`) === "yes";
         let state: BootState = { roomId, record, invite, inviteToken, access, firebaseSecurity, owner };
