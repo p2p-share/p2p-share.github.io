@@ -217,6 +217,26 @@ textarea:focus-visible {
   margin-left: auto;
 }
 
+.connection-status-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.connection-log-button {
+  width: 30px;
+  height: 30px;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  background: var(--subtle);
+}
+
+.connection-log-button:hover,
+.connection-log-button:focus-visible {
+  color: var(--text);
+  background: var(--hover);
+}
+
 .icon-button,
 .small-button,
 .status-pill,
@@ -856,6 +876,88 @@ textarea:focus-visible {
 .dialog-body {
   padding: 20px 22px 22px;
 }
+
+.connection-log-dialog {
+  display: grid;
+  gap: 16px;
+}
+
+.connection-log-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.connection-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.connection-summary .status-dot { background: #f59e0b; }
+.connection-summary.connected .status-dot {
+  background: var(--green);
+  box-shadow: 0 0 0 3px rgb(18 185 129 / 12%);
+}
+
+.connection-log-toolbar .primary-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.connection-log-toolbar .primary-button svg {
+  width: 14px;
+  height: 14px;
+}
+
+.connection-log-list {
+  display: grid;
+  gap: 1px;
+  max-height: 340px;
+  overflow: auto;
+  padding: 4px 0;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--subtle);
+}
+
+.connection-log-entry {
+  display: grid;
+  grid-template-columns: 8px 1fr;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--raised);
+}
+
+.connection-log-entry p {
+  margin: 0;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.connection-log-entry time {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.connection-log-marker {
+  width: 7px;
+  height: 7px;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: #f59e0b;
+}
+
+.connection-log-entry.success .connection-log-marker { background: var(--green); }
+.connection-log-entry.error .connection-log-marker { background: #e14b3b; }
 
 .stack {
   display: flex;
@@ -2185,6 +2287,24 @@ textarea:focus-visible {
   .presence-stack,
   .top-icon:first-of-type {
     display: none;
+  }
+
+  .connection-status-group {
+    margin-left: auto;
+  }
+
+  .connection-log-button {
+    width: 34px;
+    height: 34px;
+  }
+
+  .connection-log-toolbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .connection-log-toolbar .primary-button {
+    justify-content: center;
   }
 
   .document-name {

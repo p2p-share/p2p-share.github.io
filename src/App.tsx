@@ -104,6 +104,13 @@ type BootState = {
   owner?: boolean;
 };
 
+type ConnectionLog = {
+  id: string;
+  timestamp: number;
+  level: "info" | "success" | "error";
+  message: string;
+};
+
 type IncomingSink = {
   file: SharedFile;
   transferId: string;
@@ -234,6 +241,15 @@ export function App() {
   const [answerToken, setAnswerToken] = useState("");
   const [shareBusy, setShareBusy] = useState(false);
   const [shareError, setShareError] = useState("");
+  const [connectionLogsOpen, setConnectionLogsOpen] = useState(false);
+  const [connectionRestarting, setConnectionRestarting] = useState(false);
+  const [connectionLogs, setConnectionLogs] = useState<ConnectionLog[]>([]);
+  const addConnectionLog = useCallback((message: string, level: ConnectionLog["level"] = "info") => {
+    setConnectionLogs((current) => [
+      ...current,
+      { id: crypto.randomUUID(), timestamp: Date.now(), level, message },
+    ].slice(-100));
+  }, []);
   const [activeWorkspacePanel, setActiveWorkspacePanel] = useState<WorkspacePanel | undefined>(
     () => window.innerWidth > 1100 ? "project" : undefined,
   );
@@ -437,6 +453,24 @@ export function App() {
     window.setTimeout(() => setToast(""), 3200);
   }, []);
 
+  const restartConnection = useCallback(async () => {
+    if (!session || connectionRestarting) return;
+    setConnectionRestarting(true);
+    setShareError("");
+    addConnectionLog("Restart requested. Stopping the current peer routes…");
+    try {
+      await session.signaling.reconnect();
+      addConnectionLog("Connection restarted. Re-discovered browsers in this room.", "success");
+      showToast("Connection restarted");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not restart the connection.";
+      addConnectionLog(message, "error");
+      setShareError(message);
+    } finally {
+      setConnectionRestarting(false);
+    }
+  }, [addConnectionLog, connectionRestarting, session, showToast]);
+
   const startSession = useCallback(
     async (bootState: BootState, key?: CryptoKey) => {
       const doc = new Y.Doc();
@@ -515,7 +549,17 @@ export function App() {
         codeFiles, codeFileMeta, reviews, description, mesh, key, locked, salt, tabs, signaling,
         owner: Boolean(bootState.owner),
       });
+      setConnectionLogs([{
+        id: crypto.randomUUID(),
+        timestamp: Date.now(),
+        level: "info",
+        message: "Starting automatic connection and browser discovery…",
+      }]);
       void signaling.connect().catch((error) => {
+        addConnectionLog(
+          `Automatic connection failed. ${error instanceof Error ? error.message : "Manual invites are still available."}`,
+          "error",
+        );
         mesh.reportError(
           `Automatic connection is unavailable. Manual invites still work. ${
             error instanceof Error ? error.message : ""
@@ -528,7 +572,7 @@ export function App() {
       setReady(true);
       if (bootState.inviteToken && !needsOnboarding.current) setShareOpen(true);
     },
-    [],
+    [addConnectionLog],
   );
 
   useEffect(() => {
@@ -739,6 +783,12 @@ export function App() {
     const sendPresence = () => void session.mesh.sendToConnected(presencePayload());
     const offPeers = session.mesh.on("peers", (event) => {
       setPeerCount(event.detail);
+      addConnectionLog(
+        event.detail > 0
+          ? `${event.detail} peer ${event.detail === 1 ? "route is" : "routes are"} connected.`
+          : "No peer routes are connected; discovery is still running.",
+        event.detail > 0 ? "success" : "info",
+      );
       if (event.detail > 0) {
         void Promise.all(session.mesh.connectedPeerIds.map((peerId) =>
           session.mesh.sendTo(peerId, {
@@ -751,6 +801,7 @@ export function App() {
     });
     const offError = session.mesh.on("error", (event) => {
       setShareError(event.detail);
+      addConnectionLog(event.detail, "error");
     });
     const offMessage = session.mesh.on("message", (event) => {
       const { origin, body } = event.detail;
@@ -1095,7 +1146,7 @@ export function App() {
       window.clearInterval(heartbeat);
       session.mesh.disconnect();
     };
-  }, [localColor, openCall, session, showToast]);
+  }, [addConnectionLog, localColor, openCall, session, showToast]);
 
   useEffect(() => {
     if (!session) return;
@@ -2275,10 +2326,20 @@ export function App() {
               </span>
             ))}
           </div>
-          <button className="status-pill" onClick={() => setShareOpen(true)}>
-            <span className={`status-dot ${peerCount ? "online" : ""}`} />
-            {peerCount ? `${peerCount} ${peerCount === 1 ? "route" : "routes"}` : "Connecting"}
-          </button>
+          <div className="connection-status-group">
+            <button className="status-pill" onClick={() => setShareOpen(true)}>
+              <span className={`status-dot ${peerCount ? "online" : ""}`} />
+              {peerCount ? `${peerCount} ${peerCount === 1 ? "route" : "routes"}` : "Connecting"}
+            </button>
+            <button
+              className="icon-button connection-log-button"
+              onClick={() => setConnectionLogsOpen(true)}
+              aria-label="Open connection logs"
+              title="Connection logs"
+            >
+              <Icon name="history" />
+            </button>
+          </div>
           <div className="desktop-tools">
             <button className="icon-button top-icon" onClick={() => setFilesOpen((value) => !value)} aria-label="Open direct file sharing" aria-pressed={filesOpen} title="Share files">
               <Icon name="attachment" />
@@ -2750,6 +2811,41 @@ export function App() {
         }}
         onJoin={() => void joinInvite()}
       />
+
+      <Dialog
+        open={connectionLogsOpen}
+        title="Connection logs"
+        description={`Automatic discovery for room ${session.roomId}. Restarting re-reads the room's current browsers and signaling records.`}
+        onClose={() => setConnectionLogsOpen(false)}
+        wide
+      >
+        <div className="dialog-body connection-log-dialog">
+          <div className="connection-log-toolbar">
+            <span className={`connection-summary ${peerCount ? "connected" : ""}`}>
+              <span className="status-dot" />
+              {peerCount ? `${peerCount} connected ${peerCount === 1 ? "route" : "routes"}` : "Waiting for peer routes"}
+            </span>
+            <button className="primary-button" onClick={() => void restartConnection()} disabled={connectionRestarting}>
+              <Icon name="refresh" />
+              {connectionRestarting ? "Restarting…" : "Restart connection"}
+            </button>
+          </div>
+          <div className="connection-log-list" role="log" aria-live="polite" aria-label="Connection activity">
+            {!connectionLogs.length && <p className="empty-state">No connection activity has been recorded yet.</p>}
+            {connectionLogs.map((entry) => (
+              <article className={`connection-log-entry ${entry.level}`} key={entry.id}>
+                <span className="connection-log-marker" aria-hidden="true" />
+                <div>
+                  <p>{entry.message}</p>
+                  <time dateTime={new Date(entry.timestamp).toISOString()}>
+                    {new Date(entry.timestamp).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })}
+                  </time>
+                </div>
+              </article>
+            ))}
+          </div>
+        </div>
+      </Dialog>
 
       <Dialog
         open={onboardingOpen}
