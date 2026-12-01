@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import QRCode from "qrcode";
-import type { AccessMode, PeerActivity, Presence } from "../types";
+import type { AccessMode, EditAccessRequest, PeerActivity, Presence } from "../types";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icons";
 
@@ -133,6 +133,8 @@ export function ShareDialog({
   peerCount,
   peers,
   activity,
+  accessRequests,
+  editAccessRequestPending,
   peerPolicies,
   currentAccess,
   canManagePeers,
@@ -140,6 +142,8 @@ export function ShareDialog({
   onCreateInvite,
   onResetInvite,
   onChangePeerAccess,
+  onRequestEditAccess,
+  onDecideEditAccessRequest,
   onJoin,
 }: {
   open: boolean;
@@ -153,6 +157,8 @@ export function ShareDialog({
   peerCount: number;
   peers: Presence[];
   activity: PeerActivity[];
+  accessRequests: EditAccessRequest[];
+  editAccessRequestPending: boolean;
   peerPolicies: Map<string, AccessMode>;
   currentAccess: AccessMode;
   canManagePeers: boolean;
@@ -160,6 +166,8 @@ export function ShareDialog({
   onCreateInvite: (access: AccessMode, password?: string) => void;
   onResetInvite: () => void;
   onChangePeerAccess: (peerId: string, access: AccessMode, expiresAt?: number) => void;
+  onRequestEditAccess: () => void;
+  onDecideEditAccessRequest: (request: EditAccessRequest, approved: boolean) => void;
   onJoin: () => void;
 }) {
   const [access, setAccess] = useState<AccessMode>("edit");
@@ -223,6 +231,29 @@ export function ShareDialog({
             <span className="signal-card-icon"><Icon name="users" /></span>
             <div><strong>{peerCount} direct {peerCount === 1 ? "route" : "routes"} active</strong><span>Large rooms relay collaboration across a bounded peer overlay.</span></div>
           </div>
+
+          {currentAccess === "read" && (
+            <div className="callout access-request-callout">
+              <Icon name="edit" />
+              <div><strong>Need to make changes?</strong><span>Ask a connected edit-capable peer to grant you edit access.</span></div>
+              <button className="secondary-button" disabled={editAccessRequestPending} onClick={onRequestEditAccess}>
+                {editAccessRequestPending ? "Request sent" : "Request edit access"}
+              </button>
+            </div>
+          )}
+
+          {canManagePeers && accessRequests.length > 0 && (
+            <section className="access-request-list" aria-label="Edit access requests">
+              <div className="peer-manager-heading"><strong>Edit access requests</strong><span>Approve requests from read-only peers.</span></div>
+              {accessRequests.map((request) => (
+                <div className="access-request-row" key={request.requestId}>
+                  <span><strong>{request.name}</strong><small>Requesting edit access</small></span>
+                  <button className="secondary-button" onClick={() => onDecideEditAccessRequest(request, false)}>Deny</button>
+                  <button className="primary-button" onClick={() => onDecideEditAccessRequest(request, true)}>Approve</button>
+                </div>
+              ))}
+            </section>
+          )}
 
           {!inviteLink ? (
             <>
@@ -297,7 +328,7 @@ export function ShareDialog({
                         <span title={peer.peerId}>Peer {peer.peerId.slice(0, 8)}…</span>
                       </div>
                       <span className={`peer-connected-state ${peer.quality || "good"}`}><i />{peer.quality === "reconnecting" ? "Reconnecting" : peer.quality === "degraded" ? "Degraded" : "Connected"}</span>
-                      {canManagePeers && !peer.local ? (
+                      {canManagePeers && !peer.local && !peer.owner ? (
                         <label className="peer-access-control">
                           <span className="sr-only">Access for {peer.name}</span>
                           <select

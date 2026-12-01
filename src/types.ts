@@ -48,6 +48,13 @@ export type RoomAnnouncement = {
   at: number;
 };
 
+export type EditAccessRequest = {
+  requestId: string;
+  peerId: string;
+  name: string;
+  createdAt: number;
+};
+
 export type ChatMessage = {
   id: string;
   peerId: string;

@@ -72,7 +72,7 @@ import { useRoomPersistence } from "./hooks/useRoomPersistence";
 
 const RunnerPanel = lazy(() => import("./components/RunnerPanel").then(({ RunnerPanel: panel }) => ({ default: panel })));
 const WorkbenchPanel = lazy(() => import("./components/WorkbenchPanel").then(({ WorkbenchPanel: panel }) => ({ default: panel })));
-import type { AccessMode, AnalysisReport, ChatMessage, CodeFileMeta, PeerActivity, Presence, ProjectManifest, ReviewEntry, RoomAnnouncement, RoomRecord, RunResult, SharedFile, Transfer, VersionLog } from "./types";
+import type { AccessMode, AnalysisReport, ChatMessage, CodeFileMeta, EditAccessRequest, PeerActivity, Presence, ProjectManifest, ReviewEntry, RoomAnnouncement, RoomRecord, RunResult, SharedFile, Transfer, VersionLog } from "./types";
 
 type Session = {
   roomId: string;
@@ -375,6 +375,10 @@ export function App() {
   activeFileIdRef.current = activeFileId;
   const localCursorRef = useRef({ anchor: 0, head: 0 });
   const [peerPolicies, setPeerPolicies] = useState<Map<string, AccessMode>>(new Map());
+  const peerPoliciesRef = useRef(peerPolicies);
+  peerPoliciesRef.current = peerPolicies;
+  const [editAccessRequests, setEditAccessRequests] = useState<EditAccessRequest[]>([]);
+  const [editAccessRequestPending, setEditAccessRequestPending] = useState(false);
   const [accessOverride, setAccessOverride] = useState<AccessMode>();
   const ownerPeerId = useRef<string | undefined>(undefined);
   const [localFiles, setLocalFiles] = useState<Set<string>>(new Set());
@@ -669,6 +673,13 @@ export function App() {
           }
         }
         const requestedAccess = params.get("access");
+        if (!requestedAccess && !invite?.access) {
+          // A plain room URL is an editable entry point. Temporary read-only
+          // state must come from an explicit access URL/invite or a live owner
+          // access-change message, not from stale session storage.
+          sessionStorage.removeItem(`p2p-share:access:${roomId}`);
+          sessionStorage.removeItem(`sharecode:access-expiry:${roomId}`);
+        }
         const access = requestedAccess === "read" ? "read" as const : requestedAccess === "edit" ? "edit" as const : undefined;
         const owner = firebaseSecurity?.isOwner === true
           || sessionStorage.getItem(`p2p-share:created-room:${roomId}`) === "yes";
@@ -919,9 +930,12 @@ export function App() {
           return;
         }
         if (body.type === "access-change" && body.target === session.mesh.peerId) {
-          if (ownerPeerId.current && origin !== ownerPeerId.current) return;
+          if (session.owner) return;
+          const senderAccess = peerPoliciesRef.current.get(origin);
+          if (origin !== ownerPeerId.current && senderAccess !== "edit") return;
           const nextAccess: AccessMode = body.access === "read" ? "read" : "edit";
           setAccessOverride(nextAccess);
+          setEditAccessRequestPending(false);
           sessionStorage.setItem(`p2p-share:access:${session.roomId}`, nextAccess);
           const expiresAt = Number(body.expiresAt);
           if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
@@ -935,6 +949,24 @@ export function App() {
             }, expiresAt - Date.now());
           }
           showToast(nextAccess === "read" ? "The room owner changed your access to read only." : "The room owner granted edit access.");
+          return;
+        }
+        if (body.type === "access-request" && session.mesh.isPeerConnected(origin)) {
+          if (accessModeRef.current === "read") return;
+          setEditAccessRequests((current) => current.some((request) => request.requestId === String(body.requestId))
+            ? current
+            : [...current, {
+                requestId: String(body.requestId),
+                peerId: origin,
+                name: String(body.name || "Peer"),
+                createdAt: Date.now(),
+              }].slice(-20));
+          showToast(`${String(body.name || "A peer")} requested edit access`);
+          return;
+        }
+        if (body.type === "access-request-result" && body.target === session.mesh.peerId) {
+          setEditAccessRequestPending(false);
+          showToast(body.approved === true ? "Edit access granted" : "Edit access request declined");
           return;
         }
         if (body.type === "peer-offer" && body.target === session.mesh.peerId) {
@@ -2370,6 +2402,38 @@ export function App() {
     updateTransfer(setTransfers, transferId, { priority });
   };
 
+  const requestEditAccess = async () => {
+    if (!session || !isReadOnly || editAccessRequestPending) return;
+    const editPeers = session.mesh.connectedPeerIds.filter((peerId) =>
+      peerPoliciesRef.current.get(peerId) === "edit"
+      || presences.some((presence) => presence.peerId === peerId && presence.access === "edit"),
+    );
+    if (!editPeers.length) {
+      showToast("No connected edit-capable peer is available.");
+      return;
+    }
+    const requestId = crypto.randomUUID();
+    setEditAccessRequestPending(true);
+    await Promise.all(editPeers.map((peerId) => session.mesh.sendTo(peerId, {
+      type: "access-request",
+      target: peerId,
+      requestId,
+      name: localNameRef.current,
+    }).catch(() => undefined)));
+    showToast("Edit access request sent");
+  };
+
+  const decideEditAccessRequest = async (request: EditAccessRequest, approved: boolean) => {
+    if (!session || isReadOnly) return;
+    setEditAccessRequests((current) => current.filter((item) => item.requestId !== request.requestId));
+    await session.mesh.sendTo(request.peerId, {
+      type: approved ? "access-change" : "access-request-result",
+      target: request.peerId,
+      ...(approved ? { access: "edit" } : { approved: false }),
+    }).catch((error) => showToast(error instanceof Error ? error.message : "Could not respond to the access request."));
+    if (approved) showToast(`${request.name} can edit now`);
+  };
+
   const previewSharedFile = async (file: SharedFile) => {
     if (!session) return;
     const blob = fileSources.current.get(file.id) || await getFile(session.roomId, file.id);
@@ -3196,9 +3260,11 @@ export function App() {
         peerCount={peerCount}
         peers={allPresence}
         activity={peerActivity}
+        accessRequests={editAccessRequests}
+        editAccessRequestPending={editAccessRequestPending}
         peerPolicies={peerPolicies}
         currentAccess={accessMode}
-        canManagePeers={session.owner}
+        canManagePeers={!isReadOnly}
         roomLocked={session.locked}
         onCreateInvite={(access, invitePassword) => void createInvite(access, invitePassword)}
         onResetInvite={() => {
@@ -3215,6 +3281,8 @@ export function App() {
             ...(expiresAt ? { expiresAt } : {}),
           }).catch((error) => showToast(error instanceof Error ? error.message : "Could not update peer access."));
         }}
+        onRequestEditAccess={() => void requestEditAccess()}
+        onDecideEditAccessRequest={(request, approved) => void decideEditAccessRequest(request, approved)}
         onJoin={() => void joinInvite()}
       />
 

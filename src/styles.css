@@ -2348,6 +2348,41 @@ textarea:focus-visible {
 .peer-activity-item strong { color: var(--text); }
 .peer-activity-item time { color: var(--faint); font-size: 10px; }
 
+.access-request-callout {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.access-request-callout > div { min-width: 0; flex: 1; }
+.access-request-callout > div span { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
+
+.access-request-list {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.access-request-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 7px;
+}
+
+.access-request-row > span { min-width: 0; }
+.access-request-row strong,
+.access-request-row small { display: block; }
+.access-request-row small { margin-top: 2px; color: var(--muted); font-size: 10px; }
+
+@media (max-width: 560px) {
+  .access-request-callout { align-items: flex-start; flex-wrap: wrap; }
+  .access-request-callout .secondary-button { width: 100%; justify-content: center; }
+  .access-request-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .access-request-row .primary-button { grid-column: 2; grid-row: 1; }
+}
+
 @media (max-width: 560px) {
   .peer-detail-card {
     grid-template-columns: 32px minmax(0, 1fr) auto;
