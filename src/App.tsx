@@ -660,7 +660,8 @@ export function App() {
         const roomId = invite?.roomId || params.get("room") || newRoomId();
         const record = await getRoom(roomId);
         let firebaseSecurity: FirebaseRoomSecurity | undefined;
-        if (import.meta.env.VITE_UI_SMOKE_LOCAL_ONLY !== "true") {
+        const explicitNewRoom = sessionStorage.getItem(`p2p-share:created-room:${roomId}`) === "yes";
+        if (!explicitNewRoom && import.meta.env.VITE_UI_SMOKE_LOCAL_ONLY !== "true") {
           try {
             firebaseSecurity = await getFirebaseRoomSecurity(roomId);
           } catch {
@@ -1902,7 +1903,9 @@ export function App() {
     ) {
       return;
     }
-    location.href = roomUrl(newRoomId());
+    const roomId = newRoomId();
+    sessionStorage.setItem(`p2p-share:created-room:${roomId}`, "yes");
+    location.href = roomUrl(roomId);
   };
 
   const savePreferences = () => {
